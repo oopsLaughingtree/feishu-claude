@@ -7,6 +7,7 @@ Claude 的回复与工具调用实时转发回飞书，实现远程操控。
 
 可用命令：/help /new /exit /handover /stop /status /session /sessions /takeover /cwd /mode /mute /unmute /provider /roster /qa /hud
 （会话独占：同一会话只归一个聊天，后接管者优先，被挤掉的聊天会收到通知）"""
+import glob
 import json
 import os
 import re
@@ -4454,12 +4455,185 @@ def _local_provider_cmd(chat_id: str, arg: str, provs: list) -> None:
     send_text(chat_id, "\n".join(tips))
 
 
+# ---------------- /skill：分身可用 skill 清单 + 显式调用（11-30 用户需求） ----------------
+def _available_skills(sid: str = "") -> list:
+    """分身当前可用的 skill 清单（转录注入的清单=运行时真实面，盘上无静态目录可枚举）。
+
+    数据源=绑定会话的最近转录：CLI 把清单以 system-reminder 形态写进首条
+    上下文，形态固定为「available for use with the Skill tool:」后接
+    `- name: 描述` 行。清单独于会话快照——同机不同会话加载的 skill 面
+    一致（内置+用户级+cwd 项目级），取近期任一转录即可代表。
+    找不到清单（转录缺失/太老/无 Skill 注入）返回 []，调用方降级提示。"""
+    files = []
+    if sid:
+        f, _ = _find_session_file(sid)
+        if f:
+            files = [f]
+    if not files:
+        # 没绑定会话：退回本机最近活跃的任一转录（同机 skill 面一致）
+        cands = glob.glob(str(Path.home() / ".claude" / "projects" / "*" / "*.jsonl"))
+        files = sorted(cands, key=lambda p: Path(p).stat().st_mtime, reverse=True)[:3]
+    # 首条 skill 清单写在会话开头（首条上下文注入），大转录尾部窗口扫不到——
+    # 从文件头扫前 512KB（清单段总在最前）；老转录找不到再退尾部窗口
+    for f in files:
+        try:
+            st = Path(f).stat()
+            if time.time() - st.st_mtime > 7 * 86400:
+                continue   # 太老的转录清单可能过期，跳过
+            with Path(f).open("rb") as fh:
+                data = fh.read(512 * 1024).decode("utf-8", "replace")
+        except OSError:
+            continue
+        marker = "available for use with the Skill tool:"
+        idx = data.find(marker)
+        if idx < 0:
+            continue
+        seg = data[idx:idx + 6000]
+        items = []
+        seen = set()
+        for m in re.finditer(r"- ([a-zA-Z0-9_:\-]+):([^\n\\]*)", seg):
+            name = m.group(1)
+            if name in seen:
+                break   # 清单段结束（重复出现=撞上别的文本段）
+            seen.add(name)
+            desc = m.group(2).strip()[:60]
+            # 来源粗标：插件 skill 带包名前缀（pack:skill 形态）
+            src = "插件" if ":" in name else ""
+            items.append({"name": name, "desc": desc, "src": src})
+        if items:
+            return items
+    return []
+
+
+def _skill_cmd(chat_id: str, arg: str) -> None:
+    """/skill 入口：无参列清单，带参数显式调用（照 /compact 双路：空闲直送/不在冷启动）。
+
+    显式调用的本质=替用户把「用 Skill 工具调 X 干 Y」这句自然语言直接以
+    stream-json user 消息写进分身 stdin，Skill 工具面本来就加载着，CLI 收到
+    即执行——比自然语言托付更精确（不怕模型改道走别的工具）。
+    """
+    sess = _sessions.get(chat_id) or {}
+    sid = sess.get("session_id") or ""
+    skills = _available_skills(sid)
+    a = arg.strip()
+    if not a:
+        # 清单视图
+        lines = ["🧩 分身可用的 skill"]
+        if skills:
+            for i, s in enumerate(skills, 1):
+                mark = f"{s['src']}·" if s["src"] else ""
+                lines.append(f"{i}. {s['name']}（{mark}{s['desc']}）"
+                             if (s['desc'] or s['src']) else f"{i}. {s['name']}")
+            lines.append("")
+            lines.append(f"调用：/skill <名称> [要求]（如 /skill dataviz 画个柱状图）")
+        else:
+            lines.append("· 未找到可用清单（当前会话转录里没有 Skill 注入记录）")
+            lines.append("· 分身的 skill 面=内置+用户级+cwd 项目级；装了新 skill 后")
+            lines.append("  发条消息让分身跑一轮，清单会随转录更新，再 /skill 查看")
+        if not sid:
+            lines.append("")
+            lines.append("· 本聊天尚未绑定会话——清单取自本机最近会话（同机一致）；")
+            lines.append("  发条消息绑定后再用 /skill <名称> 调用")
+        send_text(chat_id, "\n".join(lines))
+        return
+    # 调用视图：定位 skill（全名唯一 / 前缀唯一展开）
+    parts = a.split(None, 1)
+    target = parts[0]
+    req = parts[1].strip() if len(parts) > 1 else ""
+    matched = None
+    if skills:
+        exact = [s for s in skills if s["name"].lower() == target.lower()]
+        pfx = [s for s in skills if s["name"].lower().startswith(target.lower())]
+        if len(exact) == 1:
+            matched = exact[0]
+        elif len(pfx) == 1:
+            matched = pfx[0]
+        elif len(pfx) > 1:
+            send_text(chat_id, f"❓ 「{target}」匹配多个 skill："
+                               f"{'、'.join(s['name'] for s in pfx)}（多打几位消歧义）")
+            return
+    if matched is None:
+        hint = ""
+        if skills:
+            hint = "\n可用：" + "、".join(s["name"] for s in skills[:12])
+        send_text(chat_id, f"❌ 未找到 skill「{target}」{hint}")
+        return
+    name = matched["name"]
+    ask = f"用 Skill 工具调用 {name} skill" + (f"，要求：{req}" if req else "")
+    payload = json.dumps({"type": "user", "message": {"role": "user",
+                          "content": [{"type": "text", "text": ask}]}},
+                         ensure_ascii=False) + "\n"
+    with _running_lock:
+        slot = _running.get(sid) or _running.get(chat_id)
+        proc = (slot or {}).get("proc")
+        if not slot or proc is None or proc.poll() is not None:
+            threading.Thread(target=_spawn_and_skill, args=(chat_id, sid, payload, name),
+                             daemon=True).start()
+            send_text(chat_id, f"🧩 分身进程不在运行——正在 --resume 冷启动并调用 skill「{name}」…")
+            return
+        if slot.get("in_turn"):
+            send_text(chat_id, "⏳ 分身正在跑回合，这轮结束后再 /skill（或直接发消息排队）。")
+            return
+        try:
+            with slot["wlock"]:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            slot["last_event"] = time.time()
+            slot["turn_start"] = time.time()
+            slot["in_turn"] = True
+            slot["last_text_block"] = ""
+            slot["last_usage"] = None
+        except (BrokenPipeError, OSError, ValueError):
+            send_text(chat_id, "❌ 写入分身失败（管道可能已断）；稍后重试或直接发消息让分身重建。")
+            return
+    if chat_id in _quiet:
+        _start_progress(chat_id, slot)
+    else:
+        send_text(chat_id, f"🧩 已调用 skill「{name}」" + (f"（{req[:60]}）" if req else "")
+                           + "，执行中——结果按正常回合转发。")
+
+
+def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
+    """/skill 冷启动路径：进程不在时 --resume 拉起再注入 Skill 调用（照 _spawn_and_compact）。"""
+    with _running_lock:
+        key = _task_key(chat_id)
+        slot = _running.get(key)
+        if slot is not None:
+            if slot.get("chat_id") != chat_id:
+                send_text(chat_id, f"⚠️ 会话 {key[:8]}… 正在被另一个聊天使用，无法调用。")
+                return
+        slot = {"chat_id": chat_id, "proc": None, "started": time.time(), "reason": None,
+                "wlock": threading.Lock(), "last_event": time.time(),
+                "turn_start": time.time(), "in_turn": False, "sid": sid,
+                "mode": _chat_mode(chat_id), "provider": _provider_now()}
+        try:
+            proc = _spawn_claude(chat_id, sid)
+        except (FileNotFoundError, OSError) as e:
+            send_text(chat_id, f"❌ 冷启动失败：{e!r}")
+            return
+        slot["proc"] = proc
+        _running[key] = slot
+        try:
+            with slot["wlock"]:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            slot["in_turn"] = True
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+    if chat_id in _quiet:
+        _start_progress(chat_id, slot)
+    else:
+        send_text(chat_id, f"🧩 已冷启动并调用 skill「{name}」，执行中——结果按正常回合转发。")
+    threading.Thread(target=_session_reader, args=(chat_id, key, slot), daemon=True).start()
+    threading.Thread(target=_session_watchdog, args=(chat_id, key, slot), daemon=True).start()
+
+
 # ---------------- 命令缩写（/ob → /observe：唯一前缀展开，歧义则提示补全） ----------------
 COMMANDS = ["/help", "/new", "/exit", "/stop", "/status", "/session", "/sessions",
             "/takeover", "/peek", "/observe", "/unobserve", "/unqueue", "/rename",
             "/cwd", "/file", "/mode", "/model", "/mute", "/unmute", "/quiet", "/unquiet",
             "/listen", "/provider", "/handover", "/compact", "/roster", "/qa",
-            "/hud", "/schedule", "/tasks", "/idle"]
+            "/hud", "/schedule", "/tasks", "/idle", "/skill"]
 
 
 def _expand_cmd(text: str):
@@ -5279,6 +5453,8 @@ def handle_command(chat_id: str, text: str) -> None:
                 send_text(chat_id, "🧹 已向分身发送压缩指令（生成摘要会调一次模型，完成后有 ✅ 回执）。")
             else:
                 send_text(chat_id, "❌ 写入分身失败（管道可能已断）；稍后重试或直接发消息让分身重建。")
+    elif cmd == "/skill":
+        _skill_cmd(chat_id, arg)
     else:
         send_text(chat_id, f"未知命令 {cmd}，发送 /help 查看可用命令。")
 
