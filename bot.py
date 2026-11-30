@@ -4332,16 +4332,28 @@ def _switch_provider(chat_id: str, arg: str) -> None:
         CCSWITCH_SETTINGS.write_text(json.dumps(cs, ensure_ascii=False, indent=2), "utf-8")
     except Exception as e:
         log(f"[Provider 状态同步失败，settings.json 已切换] {e!r}")
-    # 3) 清聊天级模型（模型名跨网关不通用）+ 回收空闲分身（揣着旧 key）
+    # 3) 清聊天级模型（模型名跨网关不通用）+ 清本聊天 local 绑定 + 回收空闲分身
+    #    local 绑定劫持问题（11-30 用户报障"切 provider 后 /model 选项还是全局的"）：
+    #    本聊天绑定了供应商时，/model 清单与 spawn 注入都走绑定口径，全局切换
+    #    被完全架空——用户视角"切了没生效"。定调：全局切换=最新意图，本聊天的
+    #    绑定自动解除（其他聊天的绑定是显式设置，不动）；要固定本聊天重新 local。
     with _models_lock:
         cleared = len(_chat_models)
         _chat_models.clear()
     save_models()
+    with _providers_guard:
+        old_binding = _chat_providers.pop(chat_id, None)
+    if old_binding:
+        save_chat_providers()
     idle, busy = _recycle_idle_children()
     tips = [f"🔄 供应商已切换：{target['name']}（{target['base']}）",
             "· 新起进程立即用新 key；终端里的活会话需重启 resume 才换"]
     if cleared:
         tips.append(f"· 已清除 {cleared} 个聊天的模型设置（模型名跨网关不通用，/model 重选）")
+    if old_binding:
+        tips.append(f"· 已解除本聊天的供应商绑定（原绑定 {old_binding}，它会把全局切换"
+                    f"架空回 {old_binding}）——现在本聊天跟随全局；要固定本聊天专用供应商"
+                    "再 /provider local <名称>")
     if idle:
         tips.append(f"· 已回收空闲分身 {idle} 个（绑定保留，发消息自动续接）")
     if busy:
