@@ -170,6 +170,8 @@ HELP_TEXT = """📖 命令列表
 /schedule daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天会话（探索日报等）；every Nm <指令> = 间隔监控（无变化静默不汇报）；list/off/on/del 管理
 /tasks — 本聊天的 agent 任务跟踪列表（agent 长任务自动建；总览在飞书任务中心「Claude 任务」清单）
 /idle [分钟] — 本聊天闲置回收时长（查看/设置；不活跃多久后杀进程，上下文不丢自动续接；reset 恢复全局默认）
+/skill [名称] [要求] — 分身 skill 清单查看 / 显式调用（/skill dataviz 画个柱状图）
+/reboot [yes] — 重启机器人主进程（AI 失效时的自救命令；不带参数只显示确认提示，/reboot yes 执行）
 /provider [序号|名称] — 查看/切换全局 Claude 供应商；local 子命令绑定本聊天（/provider local <序号|名称>，reset 解绑）
 /unqueue — 取消排队接管
 /rename [名字] — 给当前会话起名（/sessions 列表优先显示名字）
@@ -217,6 +219,8 @@ HELP_MD = """**🧩 会话管理**
 - **/hud** [on|off] — 会话监控 HUD：置顶区常驻卡片显示 Context 占用/缓存命中/首响/吞吐（带本会话基线），劣化自动变黄红并给建议（/compact 等），回合结束自动刷新
 - **/schedule** daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天绑定的会话（探索日报）；**every 30m <指令>** — 间隔监控：每 N 分钟检查一次，无变化只回 [NO-CHANGE] 静默不汇报，变了才详细汇报（建议配 /quiet）；/schedule list 查看，off|on 暂停恢复，del 删除
 - **/tasks** — 本聊天的 agent 任务跟踪列表（agent 执行长任务时自动建飞书任务并更新进展；全局总览在飞书任务中心「Claude 任务」清单）
+- **/skill** [名称] [要求] — 分身 skill 清单查看 / 显式调用（如 /skill dataviz 画个柱状图；清单=内置+用户级+项目级，/skill 无参查看）
+- **/reboot** [yes] — 重启机器人主进程（AI 失效时的自救命令——命令解析在 bot 进程不经 AI；需 /reboot yes 二次确认，约 10~20 秒恢复）
 - **/provider** [序号|名称] — 查看/切换全局 Claude 供应商（cc-switch 库；切换即换 key，新起进程生效）；**local 子命令**绑定本聊天：/provider local <序号|名称> 只影响本聊天分身（env 注入子进程，全局不动），/provider local 查看，reset 解绑回全局
 - **/listen** — 群聊免 @ 模式：本群所有消息直接发给机器人（适合只有你+机器人的群）
 - **/mute · /unmute** — 暂停/恢复桌面事件推送（全局）
@@ -4629,11 +4633,32 @@ def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
 
 
 # ---------------- 命令缩写（/ob → /observe：唯一前缀展开，歧义则提示补全） ----------------
+def _reboot_self() -> None:
+    """异步执行 restart.ps1 重启自身（/reboot yes 的落地线程）。
+
+    ps1 干三件事：杀所有 bot.py 实例 → 间隔 2s → Start-Process 拉起新实例
+    并写 boot_reason.flag（新进程 _boot_notice 据此报"部署重启完成"）。
+    本进程在第一步被杀，线程随之消亡——无需收尾逻辑。
+    已知竞态（11-28 事故）：keepalive 计划任务若撞进 2s 空窗会先拉起一个实例，
+    restart.ps1 随后再拉起第二个 → 双进程。端口互斥上线前此风险存在但概率低
+    （计划任务 5 分钟一拍，撞中 2s 窗口的概率 ~0.7%）；重启命令是低频自救手段，
+    可接受。"""
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(BASE_DIR / "restart.ps1"), "-Reason", "manual"],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log("[重启命令] restart.ps1 已拉起")
+    except Exception as e:
+        log(f"[重启命令] 拉起 restart.ps1 失败：{e!r}")
+
+
 COMMANDS = ["/help", "/new", "/exit", "/stop", "/status", "/session", "/sessions",
             "/takeover", "/peek", "/observe", "/unobserve", "/unqueue", "/rename",
             "/cwd", "/file", "/mode", "/model", "/mute", "/unmute", "/quiet", "/unquiet",
             "/listen", "/provider", "/handover", "/compact", "/roster", "/qa",
-            "/hud", "/schedule", "/tasks", "/idle", "/skill"]
+            "/hud", "/schedule", "/tasks", "/idle", "/skill", "/reboot"]
 
 
 def _expand_cmd(text: str):
@@ -5216,6 +5241,22 @@ def handle_command(chat_id: str, text: str) -> None:
             send_markdown(chat_id, "\n".join(_roster_lines(20, arg.strip())))
     elif cmd == "/schedule":
         _schedule_cmd(chat_id, arg)
+    elif cmd == "/reboot":
+        # 飞书侧重启 bot（11-30 用户需求：AI 失效时也能重启——分身/AI 全瘫时
+        # 命令解析还在 bot 主进程手里，重启是最后自救手段）。路径=异步线程跑
+        # restart.ps1（杀旧实例→间隔 2s→拉起新实例+写 boot_reason.flag=manual），
+        # 本进程被杀后回执线程自然消亡；回执先行，确保用户知道指令已受理。
+        # 防误触：必须带确认参数 /reboot yes。
+        if arg.strip().lower() != "yes":
+            send_text(chat_id, "♻️ 将重启机器人主进程（分身全部回收，下条消息自动 --resume 续接；"
+                               "飞书收发中断约 10~20 秒，期间消息会丢）。\n"
+                               "确认执行请回复：/reboot yes\n"
+                               "（AI 失效/无响应时也可用本命令自救——命令解析不经过 AI）")
+            return
+        send_text(chat_id, "♻️ 收到确认，正在重启机器人（约 10~20 秒后恢复，"
+                           "恢复后会发启动通知，届时发条消息验证）。")
+        log(f"[重启命令] chat={chat_id[-6:]} 用户触发重启")
+        threading.Thread(target=_reboot_self, daemon=True).start()
     elif cmd == "/tasks":
         # agent 任务跟踪清单（11-24）：task_mcp.py 按聊天分文件登记，这里只读
         try:
