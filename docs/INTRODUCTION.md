@@ -1,6 +1,6 @@
 # 飞书 × Claude Code 本地桥接器（feishu-claude）
 
-GitHub 仓库：**https://github.com/Laughingtree652/feishu-claude**
+GitHub 仓库：**[oopsLaughingtree/feishu-claude](https://github.com/oopsLaughingtree/feishu-claude)**
 
 ## 项目简介
 
@@ -108,9 +108,3 @@ feishu-claude 是一个飞书机器人与本地 Claude Code 的桥接器。它�
 
 1. **接入层适配器化**：将飞书特有逻辑收敛为 adapter 接口，同一套核心桥接层可扩展至其他 IM 平台
 2. **审计与成本面板**：Agent 操作追溯视图、按群/按任务的 token 消耗核算、敏感操作二次确认策略配置
-
-## 仓库
-
-项目已开源：**https://github.com/Laughingtree652/feishu-claude**
-
-仓库内含完整源码（bot.py 约 6000 行、MCP server、测试脚本 15 套）、逐次提交的功能/修复/根因记录（115 commits）及更新日志（CHANGELOG.md）。
