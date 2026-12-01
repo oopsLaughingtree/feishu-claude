@@ -14,7 +14,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = ["bot.py", "notify.py", "perm_mcp.py", "perm_gate.py", "task_mcp.py"]
+# bot 系模块全集（bot.py 主模块 + bot_* 功能子模块）。拆分重构（12-01）起
+# selfcheck 的布局断言/纯函数提取按全部模块做——函数迁去子模块后提取
+# 逻辑必须感知新文件，否则 got != WANTED_FUNCS 假报失败。
+SOURCES = ["bot.py", "bot_paths.py", "notify.py", "perm_mcp.py", "perm_gate.py",
+           "task_mcp.py"]
 
 failures: list = []
 
@@ -40,25 +44,38 @@ for fname in SOURCES:
 bot_src = sources.get("bot.py", "")
 notify_src = sources.get("notify.py", "")
 gate_src = sources.get("perm_gate.py", "")
+# bot 系模块（主模块 + 功能子模块）：布局断言与纯函数提取都按这个全集做
+bot_mods = [f for f in SOURCES if f == "bot.py" or f.startswith("bot_")]
 
 # ---------------- 2. 目录布局约定（静态断言） ----------------
-# bot.py：状态文件一律走 STATE_DIR、日志走 LOGS_DIR；BASE_DIR 只许引用
+# bot 系模块：状态文件一律走 STATE_DIR、日志走 LOGS_DIR；BASE_DIR 只许引用
 # .env / perm_mcp.py / task_mcp.py（MCP server 代码文件）/ 目录定义 / 迁移循环变量
-bad = [ln.strip() for ln in bot_src.splitlines()
-       if 'BASE_DIR / "' in ln and not any(
-           k in ln for k in ('".env"', '"perm_mcp.py"', '"task_mcp.py"', '"data"', '"logs"', 'BASE_DIR / name'))]
-check("bot.py 无根目录状态文件残留", not bad, "; ".join(bad[:3]))
+bad = []
+for f in bot_mods:
+    for ln in sources.get(f, "").splitlines():
+        if 'BASE_DIR / "' in ln and not any(
+                k in ln for k in ('".env"', '"perm_mcp.py"', '"task_mcp.py"', '"data"', '"logs"', 'BASE_DIR / name')):
+            bad.append(f"{f}: {ln.strip()}")
+check("bot 系模块无根目录状态文件残留", not bad, "; ".join(bad[:3]))
 
-# bot.py：所有 STATE_DIR 落点必须登记进 _MIGRATE_FILES（新增状态文件别忘迁移）
-tree = ast.parse(bot_src)
+# bot 系模块：所有 STATE_DIR 落点必须登记进 _MIGRATE_FILES（新增状态文件别忘迁移；
+# _MIGRATE_FILES 本体留在 bot.py）
 state_files, migrate_list = set(), set()
-for node in ast.walk(tree):
-    # STATE_DIR / "xxx.json"
-    if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
-            and isinstance(node.left, ast.Name) and node.left.id == "STATE_DIR"
-            and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)):
-        state_files.add(node.right.value)
-migrate_node = next((n for n in tree.body if isinstance(n, ast.Assign)
+trees = []
+for f in bot_mods:
+    src = sources.get(f, "")
+    if not src:
+        continue
+    t = ast.parse(src)
+    trees.append((f, t))
+    for node in ast.walk(t):
+        # STATE_DIR / "xxx.json"
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+                and isinstance(node.left, ast.Name) and node.left.id == "STATE_DIR"
+                and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)):
+            state_files.add(node.right.value)
+bot_tree = ast.parse(bot_src)
+migrate_node = next((n for n in bot_tree.body if isinstance(n, ast.Assign)
                      and any(getattr(t, "id", "") == "_MIGRATE_FILES" for t in n.targets)), None)
 if migrate_node is not None:
     migrate_list = {e.value for e in migrate_node.value.elts
@@ -84,13 +101,14 @@ WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP"}
 ns = {"os": os, "sys": sys, "time": __import__("time"),
       "json": __import__("json"), "re": __import__("re")}
 got = set()
-for node in tree.body:
-    if isinstance(node, ast.FunctionDef) and node.name in WANTED_FUNCS:
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
-        got.add(node.name)
-    elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in WANTED_ASSIGNS for t in node.targets):
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
+for _f, t in trees:
+    for node in t.body:
+        if isinstance(node, ast.FunctionDef) and node.name in WANTED_FUNCS:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
+            got.add(node.name)
+        elif isinstance(node, ast.Assign) and any(
+                isinstance(t2, ast.Name) and t2.id in WANTED_ASSIGNS for t2 in node.targets):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
 check(f"纯函数提取成功（{sorted(got)}）", got == WANTED_FUNCS)
 
 if got == WANTED_FUNCS:

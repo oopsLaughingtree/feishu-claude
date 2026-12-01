@@ -58,11 +58,9 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-# ---------------- 目录布局：状态进 data/、日志进 logs/ ----------------
-STATE_DIR = BASE_DIR / "data"
-LOGS_DIR = BASE_DIR / "logs"
-STATE_DIR.mkdir(exist_ok=True)
-LOGS_DIR.mkdir(exist_ok=True)
+# 目录布局常量（状态进 data/、日志进 logs/）在 bot_paths.py：全项目共享锚点，
+# bot_* 子模块同样从那里取（见 bot_paths.py 模块注释）
+from bot_paths import BASE_DIR, STATE_DIR, LOGS_DIR
 
 # 老布局（状态文件散在根目录）的一次性迁移清单：启动时老位置存在则
 # 搬进 data/（bot.log 进 logs/）。幂等；老覆盖新（割裂窗口期运行中的
