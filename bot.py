@@ -4956,21 +4956,29 @@ def handle_command(chat_id: str, text: str) -> None:
             for key, slot in slots:
                 slot["reason"] = "stop"
                 if slot.get("proc"):
-                    # 优雅中断（11-28 用户需求：stop 后还要 /compact 继续——
-                    # taskkill 整树强杀把进程弄死，stdin 也没了，/compact 只能
-                    # 等下次发消息 --resume 冷启动拉起，等半天）。改关 stdin：
-                    # claude 收到 EOF 在工具间隙终止当前回合、进程自然退出，
-                    # 读泵按 reason=stop 收尾——与闲置回收同一条优雅路径。
-                    # CLI 实测 EOF 即停：当前 API 调用返回后不再发起新调用。
+                    # 中断语义实测定谳（12-01）：CLI 对 stdin EOF 的处理=「不再读
+                    # 新消息，当前回合照常跑完」——直接实验证实（回合中 EOF 后
+                    # tool_result/thinking 继续到达，45s 不退）。11-28 优雅化时
+                    # 注释"EOF 即停"是错误结论。EOF 唯一生效场景=回合空闲
+                    # （进程在等下一条消息，EOF=自然退出，与闲置回收同款）。
+                    # 故两段式：空闲→优雅关 stdin；进行中→关 stdin 防新消息 +
+                    # 强杀整树（用户要"停止"，立即生效优先；上下文在转录里，
+                    # /compact 与发消息都有冷启动路径兜底）。
+                    proc = slot["proc"]
                     try:
-                        slot["proc"].stdin.close()
+                        proc.stdin.close()   # 先 EOF：进程不收新消息，强杀前不留尾巴
                     except (BrokenPipeError, OSError, ValueError):
-                        kill_task(slot["proc"])   # 管道已断：退回强杀兜底
+                        pass
+                    if slot.get("in_turn"):
+                        kill_task(proc)
                 with _msg_queue_lock:
                     dropped_total += len(_msg_queue.pop(key, []))
             extra = f"，排队的 {dropped_total} 条消息将一并取消" if dropped_total else ""
-            send_text(chat_id, f"🛑 正在中断当前任务{extra}…"
-                               "\n· 进程将优雅退出，/compact 可立即跟上（无需等冷启动）")
+            n_busy = sum(1 for _k, s in slots if s.get("in_turn"))
+            mid = ("\n· 进行中的任务已强杀中断（上下文在转录里，/compact 可压缩后继续）"
+                   if n_busy else
+                   "\n· 进程将优雅退出，/compact 可立即跟上（无需等冷启动）")
+            send_text(chat_id, f"🛑 正在中断当前任务{extra}…{mid}")
         else:
             send_text(chat_id, "当前没有正在执行的任务。")
     elif cmd == "/status":
