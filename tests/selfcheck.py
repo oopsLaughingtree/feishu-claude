@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # 逻辑必须感知新文件，否则 got != WANTED_FUNCS 假报失败。
 SOURCES = ["bot.py", "bot_paths.py", "bot_messaging.py", "bot_progress.py",
            "bot_cards.py", "bot_sessions.py", "bot_hud.py", "bot_schedule.py",
-           "bot_ingest.py", "notify.py", "perm_mcp.py",
+           "bot_ingest.py", "bot_provider.py", "notify.py", "perm_mcp.py",
            "perm_gate.py", "task_mcp.py"]
 
 failures: list = []
