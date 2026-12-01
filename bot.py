@@ -2515,8 +2515,12 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                         _trail_push(slot, f"🔧 {summary}",
                                     tool_use_id=str(block.get("id") or ""))
                         # 阶段性总结放行判定（12-01）：工具调用到达 = 刚才那段文本
-                        # 后面还有工作 = 它是阶段性总结而非回合末回复 → 发聊天区
-                        _quiet_milestone_flush(chat_id, slot)
+                        # 后面还有工作 = 它是阶段性总结而非回合末回复 → 发聊天区。
+                        # 丢线程（12-01 排障）：send_markdown 含 0.5~1.5s 网络往返，
+                        # 同步调会拖住 reader 处理后续事件（result 转发滞后）——
+                        # milestone 是增益不阻塞事件流，异步发送。
+                        threading.Thread(target=_quiet_milestone_flush,
+                                         args=(chat_id, slot), daemon=True).start()
                         if FORWARD_TOOLS and chat_id not in _quiet:
                             if live is not None:   # 文本后紧跟工具调用：先定格卡片再发 🔧
                                 live.close()
