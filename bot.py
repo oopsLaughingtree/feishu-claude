@@ -4461,25 +4461,61 @@ def _local_provider_cmd(chat_id: str, arg: str, provs: list) -> None:
 
 
 # ---------------- /skill：分身可用 skill 清单 + 显式调用（11-30 用户需求） ----------------
-def _available_skills(sid: str = "") -> list:
-    """分身当前可用的 skill 清单（转录注入的清单=运行时真实面，盘上无静态目录可枚举）。
+def _skills_from_disk(cwd: str = "") -> list:
+    """实时扫盘上的用户级+项目级 skill 目录（12-01 修复主数据源）。
 
-    数据源=绑定会话的最近转录：CLI 把清单以 system-reminder 形态写进首条
-    上下文，形态固定为「available for use with the Skill tool:」后接
-    `- name: 描述` 行。清单独于会话快照——同机不同会话加载的 skill 面
-    一致（内置+用户级+cwd 项目级），取近期任一转录即可代表。
-    找不到清单（转录缺失/太老/无 Skill 注入）返回 []，调用方降级提示。"""
+    ~/.claude/skills/<name>/SKILL.md（用户级，全局生效）+ <cwd>/.claude/skills/
+    （项目级，随会话工作目录）。SKILL.md frontmatter 的 name/description
+    即清单所需——实测（12-01）：新建 CLI 会话转录首部清单=36 个（13 内置+
+    23 用户级），证明 CLI 本来就实时加载这些目录；老会话（--resume）首部
+    清单是会话创建时的快照、永不重写，只拿转录会把新装的用户级 skill 全漏掉。
+    frontmatter 解析容错：name 缺失用目录名，description 截 60 字。"""
+    out = []
+    seen = set()
+    dirs = [Path.home() / ".claude" / "skills"]
+    if cwd:
+        dirs.append(Path(cwd) / ".claude" / "skills")
+    for base in dirs:
+        try:
+            entries = sorted(base.iterdir())
+        except OSError:
+            continue
+        for d in entries:
+            if not d.is_dir() or d.name in seen:
+                continue
+            f = d / "SKILL.md"
+            if not f.exists():
+                continue
+            try:
+                head = f.read_text("utf-8", errors="replace")[:800]
+            except OSError:
+                continue
+            m = re.search(r"^name:\s*(.+)$", head, re.M)
+            dm = re.search(r"^description:\s*(.+)$", head, re.M)
+            name = (m.group(1).strip() if m else "") or d.name
+            if name in seen:
+                continue
+            seen.add(name)
+            desc = (dm.group(1).strip().strip('"') if dm else "")[:60]
+            out.append({"name": name, "desc": desc, "src": "用户" if base == dirs[0] else "项目"})
+    return out
+
+
+def _skills_from_transcript(sid: str = "") -> list:
+    """转录首部的 Skill 注入清单（覆盖内置+插件面——这俩不在盘上 skills 目录，
+    只在 CLI 运行时注入；老会话快照可能陈旧，只做兜底补充源）。
+
+    形态固定为「available for use with the Skill tool:」后接 `- name: 描述` 行。
+    绑定会话优先；没绑定/找不到时取本机最近活跃的几个转录（内置/插件面
+    同机一致，取任一新会话即可代表）。"""
     files = []
     if sid:
         f, _ = _find_session_file(sid)
         if f:
             files = [f]
     if not files:
-        # 没绑定会话：退回本机最近活跃的任一转录（同机 skill 面一致）
-        cands = glob.glob(str(Path.home() / ".claude" / "projects" / "*" / "*.jsonl"))
-        files = sorted(cands, key=lambda p: Path(p).stat().st_mtime, reverse=True)[:3]
-    # 首条 skill 清单写在会话开头（首条上下文注入），大转录尾部窗口扫不到——
-    # 从文件头扫前 512KB（清单段总在最前）；老转录找不到再退尾部窗口
+        cands = Path.home().glob(".claude/projects/*/*.jsonl")
+        files = sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)[:3]
     for f in files:
         try:
             st = Path(f).stat()
@@ -4502,12 +4538,28 @@ def _available_skills(sid: str = "") -> list:
                 break   # 清单段结束（重复出现=撞上别的文本段）
             seen.add(name)
             desc = m.group(2).strip()[:60]
-            # 来源粗标：插件 skill 带包名前缀（pack:skill 形态）
             src = "插件" if ":" in name else ""
             items.append({"name": name, "desc": desc, "src": src})
         if items:
             return items
     return []
+
+
+def _available_skills(sid: str = "", cwd: str = "") -> list:
+    """分身当前可用的 skill 清单（12-01 改多源合并，修"新装用户级 skill 查不到"）。
+
+    主源=盘上 skills 目录实时扫描（用户级+项目级，装了立即可见）；辅源=
+    转录注入清单（内置+插件面只在运行时注入，盘上扫不到；老会话快照陈旧，
+    只补转录有而盘上没有的条目）。合并去重，主源信息（desc）优先。"""
+    merged = _skills_from_disk(cwd)
+    seen = {s["name"] for s in merged}
+    for s in _skills_from_transcript(sid):
+        if s["name"] not in seen:
+            seen.add(s["name"])
+            merged.append(s)
+    # 排序：盘上（用户/项目）在前，内置/插件在后，各自字母序
+    merged.sort(key=lambda s: (s.get("src") in ("插件", ""), s["name"]))
+    return merged
 
 
 def _skill_cmd(chat_id: str, arg: str) -> None:
@@ -4519,7 +4571,7 @@ def _skill_cmd(chat_id: str, arg: str) -> None:
     """
     sess = _sessions.get(chat_id) or {}
     sid = sess.get("session_id") or ""
-    skills = _available_skills(sid)
+    skills = _available_skills(sid, cwd=str(_chat_work_dir(chat_id)))
     a = arg.strip()
     if not a:
         # 清单视图
@@ -4531,10 +4583,11 @@ def _skill_cmd(chat_id: str, arg: str) -> None:
                              if (s['desc'] or s['src']) else f"{i}. {s['name']}")
             lines.append("")
             lines.append(f"调用：/skill <名称> [要求]（如 /skill dataviz 画个柱状图）")
+            lines.append("· 用户级/项目级 skill 实时扫盘（~/.claude/skills 与工作目录"
+                          " .claude/skills），装了立即可见；正在跑的老会话要重启"
+                          "（/provider local 重绑或发消息触发新进程）分身才真正装载")
         else:
-            lines.append("· 未找到可用清单（当前会话转录里没有 Skill 注入记录）")
-            lines.append("· 分身的 skill 面=内置+用户级+cwd 项目级；装了新 skill 后")
-            lines.append("  发条消息让分身跑一轮，清单会随转录更新，再 /skill 查看")
+            lines.append("· 未找到可用 skill（盘上目录与转录清单都为空）")
         if not sid:
             lines.append("")
             lines.append("· 本聊天尚未绑定会话——清单取自本机最近会话（同机一致）；")
