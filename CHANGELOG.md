@@ -5,6 +5,14 @@
 
 ---
 
+## 2026-12-01
+
+### bot.py 层次化拆分（refactor/bot-split 分支，9 步提交；纯结构移动，行为不变）
+- **结构**：bot.py 6060 行/296 个顶层名 → 主模块 2993 行 + 9 个功能子模块 + 1 个路径锚点模块。bot.py 保留契约三件套：**共享态**（会话/任务/排队/待决策等全部状态字典+锁+save_*）、**命令分发**（handle_command/on_message/dispatch_text）、**main**；功能块各归其位：`bot_messaging`（发送原语+消息文本抽取）、`bot_cards`（待决策卡+权限通道+桌面路由）、`bot_progress`（quiet 状态卡+轨迹）、`bot_sessions`（会话视图/摘要/观察/roster/qa）、`bot_hud`、`bot_schedule`、`bot_ingest`（文件接收）、`bot_provider`、`bot_paths`（路径常量，破循环 import 锚点）。
+- **打桩语义双向兼容的机理**：子模块顶部 `import bot`、函数体 `bot.X` 延迟访问共享态；bot.py 侧把子模块公共名 re-export 回 bot 命名空间。两个方向的调用点运行时都在 `bot.__dict__` 里解析名字——外部 `bot.send_text = fake` 打桩替换条目后两边同时生效。唯一禁令：子模块绝不用 `from bot import X`（会把绑定复制进子模块局部命名空间，打桩对子模块失效）。
+- **等价性证明**（每步 commit 前全跑）：① `tests/reflint.py` 新增的纯 ast 静态检查——全模块函数体裸名可解析性 + 子模块 `bot.X` 必须 ∈ bot.py 顶层名集合（漏改的跨模块引用是运行时才炸的 NameError，py_compile/import 冒烟都抓不到）；② 顶层定义守恒验证——拆分前 296 = 拆分后 10 模块并集 296，零丢失零多余；③ selfcheck 34 项全绿（提取逻辑多文件化改造后自动感知子模块）；④ py_compile + import 冒烟（关键共享对象身份断言：`bot._choices is bot_cards._choices` 等）。reflint 实战抓到 1 个真 bug：`_choices: dict = {}` 是 AnnAssign，搬移脚本漏搬且残留定义会在 re-export 后执行、用空字典覆盖共享对象（静默双字典分裂）——已修并记入脚本教训。
+- **待办**：真实消息冒烟（连飞书跑一轮）随下一批功能重启验证一起做；`python bot.py` 启动命令不变，外部（restart.ps1/notify.py/perm_gate.py 等按文件名引用 bot.py 的组件）零影响。
+
 ## 2026-11-27
 
 ### 会话级供应商绑定 /provider local（5fa0b5a）

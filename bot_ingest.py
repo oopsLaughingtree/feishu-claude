@@ -19,6 +19,19 @@ from lark_oapi.api.im.v1 import GetMessageResourceRequest
 
 import bot
 
+# ---------------- 飞书文件接收（11-12 用户批准：发文件→bot 下载→Claude 读取分析） ----------------
+# 旧口径 on_message 只认 text（其余拒收），用户实际需要发 md/pdf/doc/docx/txt/图片
+# 让 Claude 读取分析。技术链路（SDK 现成）：WS file/image 事件 content 带 file_key/
+# image_key → GET /im/v1/messages/:id/resources/:key（MessageResource.get，响应
+# .file=BytesIO 二进制流）→ 存会话工作目录 uploads/ → 转路径给 Claude。
+# 关键设计——多模态解耦（用户问"PDF 不支持多模态的模型会不会有问题"）：
+# Claude Code 的 Read 读 PDF 是渲染成图走视觉，provider 模型是否支持 image block
+# 不可赌；所以 bot 侧先把 PDF 文本层抽出来（PyMuPDF）存 .txt，docx 同款
+# （python-docx）——主体类型（md/txt/docx/文本型 PDF）全部纯文本化，任何模型
+# 能读；扫描件（抽不出文本）/图片才真依赖视觉，模型不支持时 Claude 会自然反馈。
+# 惰性 import：没装 PyMuPDF/python-docx 时仅抽取降级，bot 本体不受影响。
+# 下载放工作线程：on_message 是 SDK 回调线程，大文件不能阻塞事件泵。
+
 def _sanitize_name(name: str, fallback: str = "file") -> str:
     """清洗用户可控的文件名（路径穿越防御+Windows 非法字符+长度截断）。"""
     name = (name or "").strip().replace("\\", "/")

@@ -440,6 +440,15 @@ def _tool_summary(name: str, tool_input) -> str:
     return name
 
 
+# ---------------- 引用回复（飞书回复消息带上被回复的原消息进 Claude） ----------------
+# 11-08 需求：用户在飞书里引用回复某条消息说"这个改成蓝色"，Claude 原来只能收到
+# 回复文本本身（on_message 只取 msg.content.text，parent_id 完全没碰），"这个"指向
+# 什么全靠猜。现在按 parent_id 拉原消息拼进 prompt——原消息可能是机器人的卡片，也
+# 可能是用户自己发的消息，按 message_id GET 不挑发送者。设计边界：
+# - 只影响 Claude 任务路径：命令/!shell/权限卡文字答复/排队接管都在前面提前 return，
+#   文本保持原样不被引用块污染（回复 "/roster" 照样当命令跑）；
+# - 全链路容错：拉不到（权限/已删除/超时）→ 静默降级为普通消息，绝不阻塞发消息。
+
 def _card_text(node, out: list) -> None:
     """递归抽卡片 JSON 里的文本（按文档序）：2.0 markdown 组件、1.0 div/按钮/标题。
     采集到内容即返回，防止 values 递归把同一段重复收集。"""

@@ -9,18 +9,15 @@ Claude 的回复与工具调用实时转发回飞书，实现远程操控。
 （会话独占：同一会话只归一个聊天，后接管者优先，被挤掉的聊天会收到通知）"""
 import json
 import os
-import re
 import shlex
 import shutil
 import socket
-import sqlite3
 import subprocess
-import urllib.request
 import sys
 import threading
 import time
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
 # 闲置回收的子进程检测用；未安装（没跑 uv sync）时自动退回纯时间判定
@@ -30,22 +27,11 @@ except ImportError:
     psutil = None
 
 import lark_oapi as lark
-import requests
 from lark_oapi.api.im.v1 import (
-    CreateMessageRequest,
-    CreateMessageRequestBody,
-    CreateFileRequest,
-    CreateFileRequestBody,
-    GetMessageRequest,
-    PatchMessageRequest,
-    PatchMessageRequestBody,
     P2ImMessageReceiveV1,
     P2ImMessageRecalledV1,
-    CreatePinRequest,
-    CreatePinRequestBody,
     DeletePinRequest,
     DeleteMessageRequest,
-    GetMessageResourceRequest,
     GetChatRequest,
 )
 from dotenv import load_dotenv
@@ -1538,19 +1524,6 @@ def _session_watchdog(chat_id: str, key: str, slot: dict) -> None:
             return
 
 
-# ---------------- 飞书文件接收（11-12 用户批准：发文件→bot 下载→Claude 读取分析） ----------------
-# 旧口径 on_message 只认 text（其余拒收），用户实际需要发 md/pdf/doc/docx/txt/图片
-# 让 Claude 读取分析。技术链路（SDK 现成）：WS file/image 事件 content 带 file_key/
-# image_key → GET /im/v1/messages/:id/resources/:key（MessageResource.get，响应
-# .file=BytesIO 二进制流）→ 存会话工作目录 uploads/ → 转路径给 Claude。
-# 关键设计——多模态解耦（用户问"PDF 不支持多模态的模型会不会有问题"）：
-# Claude Code 的 Read 读 PDF 是渲染成图走视觉，provider 模型是否支持 image block
-# 不可赌；所以 bot 侧先把 PDF 文本层抽出来（PyMuPDF）存 .txt，docx 同款
-# （python-docx）——主体类型（md/txt/docx/文本型 PDF）全部纯文本化，任何模型
-# 能读；扫描件（抽不出文本）/图片才真依赖视觉，模型不支持时 Claude 会自然反馈。
-# 惰性 import：没装 PyMuPDF/python-docx 时仅抽取降级，bot 本体不受影响。
-# 下载放工作线程：on_message 是 SDK 回调线程，大文件不能阻塞事件泵。
-
 
 # ---------------- 命令缩写（/ob → /observe：唯一前缀展开，歧义则提示补全） ----------------
 COMMANDS = ["/help", "/new", "/exit", "/stop", "/status", "/session", "/sessions",
@@ -2550,15 +2523,6 @@ def on_recall(event: P2ImMessageRecalledV1) -> None:
     except Exception as e:
         print(f"[处理撤回出错] {e!r}")
 
-
-# ---------------- 引用回复（飞书回复消息带上被回复的原消息进 Claude） ----------------
-# 11-08 需求：用户在飞书里引用回复某条消息说"这个改成蓝色"，Claude 原来只能收到
-# 回复文本本身（on_message 只取 msg.content.text，parent_id 完全没碰），"这个"指向
-# 什么全靠猜。现在按 parent_id 拉原消息拼进 prompt——原消息可能是机器人的卡片，也
-# 可能是用户自己发的消息，按 message_id GET 不挑发送者。设计边界：
-# - 只影响 Claude 任务路径：命令/!shell/权限卡文字答复/排队接管都在前面提前 return，
-#   文本保持原样不被引用块污染（回复 "/roster" 照样当命令跑）；
-# - 全链路容错：拉不到（权限/已删除/超时）→ 静默降级为普通消息，绝不阻塞发消息。
 
 
 def dispatch_text(chat_id: str, text: str, sender_id: str = "",
