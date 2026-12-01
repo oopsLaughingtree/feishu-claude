@@ -1955,6 +1955,44 @@ def _trail_push(slot: dict, text: str, tool_use_id: str = "",
 _trail_push.n = 0
 
 
+# ---------------- quiet 阶段性总结转发（12-01 用户需求） ----------------
+# 长程任务里模型会在工具间隙输出阶段性文字总结（"已完成 X，接下来做 Y"），现在
+# 这些全部只进状态卡轨迹（一行 60 字摘要），用户看不到实质内容。期望：够长的
+# 阶段总结发进聊天区成一条消息（进展可读），短过渡语仍只进轨迹不刷屏。
+# 阈值按中文语感校准：一句完整总结 40~70 字符（实测样例 66），120 会把正常
+# 总结全挡掉；40 起发（≈两句话的实质内容），"好的/继续中"类过渡语（<40）不刷屏。
+QUIET_MILESTONE_MIN = 40   # 阶段性总结进聊天区的最短长度（字符）
+
+
+def _quiet_milestone(chat_id: str, final: str, slot: dict) -> None:
+    """quiet 模式的阶段性总结转发判定（assistant text 块到达时调用）。
+
+    规则：文本 ≥ QUIET_MILESTONE_MIN 且不是回合末最终回复（最终回复由
+    _finish_turn 发）→ 作为里程碑发 markdown 卡进聊天区。判定"非最终"的
+    依据：此后同回合还有工具调用（tool_use 会把 p_stage 拉回工具态）——
+    简化实现：先标记待发，若本回合最终回复与它相同则 _finish_turn 去重
+    （last_text 口径），若本回合随后又输出文本块则补发。
+    回合边界（result 到达）统一结算：结束时把未发的里程碑一起放行。
+    """
+    if final == (slot.get("p_milestone_pending") or ""):
+        return   # 同一文本重复事件（流式块+成块双路径），不重复判定
+    if len(final) < QUIET_MILESTONE_MIN:
+        return   # 短过渡语：只进轨迹，不打扰聊天区
+    slot["p_milestone_pending"] = final   # 暂挂：等确认后面还有动作或回合结束
+
+
+def _quiet_milestone_flush(chat_id: str, slot: dict, final_of_turn: bool = False) -> None:
+    """把暂挂的阶段性总结真正发进聊天区（tool_use 到达或回合结束时调用）。
+
+    tool_use 到达=刚才那段文本后面还有工作=它确实是"阶段性总结"（发）；
+    回合结束（final_of_turn=True）=这是本回合最后的话=_finish_turn 的领地
+    （去重后不发，避免双发）。"""
+    pending = slot.pop("p_milestone_pending", None)
+    if not pending or final_of_turn:
+        return
+    send_markdown(chat_id, pending)
+
+
 def _trail_settle(slot: dict, tool_use_id: str, ok: bool) -> None:
     """tool_result 到达：给对应 tool_use 的轨迹条目结算耗时与成败。
 
@@ -2446,6 +2484,7 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                                 _delete_message(live.msg_id)
                                 live = None
                             last_sent = final
+                            slot.pop("p_milestone_pending", None)
                             continue
                         # 回复成块 = 本步工具活动收束，轨迹换行（11-25）
                         _trail_push(slot, f"💬 {final[:60].replace(chr(10), ' ')}")
@@ -2460,6 +2499,10 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                             # （send_markdown 发卡失败内部再回退纯文本）
                             send_markdown(chat_id, final)
                             last_sent = final
+                        else:
+                            # quiet 且未走流式：先暂挂为"可能的阶段性总结"——
+                            # 长度够且后面还有工具动作才发聊天区（见 _quiet_milestone*）
+                            _quiet_milestone(chat_id, final, slot)
                     elif btype == "tool_use":
                         # quiet 状态卡阶段+计数（所有模式都维护，只有 quiet 有线程消费）
                         slot["p_tool_n"] = slot.get("p_tool_n", 0) + 1
@@ -2471,6 +2514,9 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                         # 11-27 起带时刻；tool_use_id 登记，tool_result 到达结算耗时
                         _trail_push(slot, f"🔧 {summary}",
                                     tool_use_id=str(block.get("id") or ""))
+                        # 阶段性总结放行判定（12-01）：工具调用到达 = 刚才那段文本
+                        # 后面还有工作 = 它是阶段性总结而非回合末回复 → 发聊天区
+                        _quiet_milestone_flush(chat_id, slot)
                         if FORWARD_TOOLS and chat_id not in _quiet:
                             if live is not None:   # 文本后紧跟工具调用：先定格卡片再发 🔧
                                 live.close()
@@ -2481,6 +2527,9 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                 if live is not None:   # 异常路径兜底：定格尚未收尾的卡片
                     live.close()
                     live = None
+                # 回合结束：暂挂的"阶段性总结"即本回合最后的话 = 最终回复，
+                # _finish_turn 负责发（去重），这里只清暂挂防泄漏到下回合
+                slot.pop("p_milestone_pending", None)
                 slot["in_turn"] = False
                 _finish_turn(chat_id, evt, last_sent, slot)
                 last_sent = ""
