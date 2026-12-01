@@ -78,6 +78,7 @@ _MIGRATE_FILES = [
     "boot_notify.ts", "boot_reason.flag", "chat_types.json",
     "hud.json", "hud_hist.json", "schedules.json", "agent_tasks",
     "chat_names.json", "idle_timeouts.json", "chat_providers.json",
+    "recovering.json",
 ]
 
 
@@ -4633,6 +4634,79 @@ def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
 
 
 # ---------------- 命令缩写（/ob → /observe：唯一前缀展开，歧义则提示补全） ----------------
+RECOVERY_FILE = STATE_DIR / "recovering.json"
+_RECOVERY_PROMPT = ("[重启恢复] 机器人主进程刚完成重启，上一个分身进程在任务执行中"
+                    "被中断。请检查上文你未完成的任务，从断点继续执行；若工作已"
+                    "实质完成，直接汇报结果与结论。不要重复问用户，直接继续。]")
+
+
+def _save_recovery_slots() -> None:
+    """重启前落盘活跃分身清单（/reboot 触发时调用；崩溃场景靠不了，接受）。
+
+    记录 bot 侧视角的会话归属：chat_id → sid。转录悬空回合由 CLI --resume
+    自动修补（<synthetic>），这里只管"哪些会话需要拉起来"。"""
+    rows = []
+    with _running_lock:
+        for slot in _running.values():
+            sid = slot.get("sid")
+            if not sid:
+                continue
+            rows.append({"chat_id": slot.get("chat_id"), "sid": sid,
+                         "in_turn": bool(slot.get("in_turn"))})
+    if not rows:
+        return
+    try:
+        RECOVERY_FILE.write_text(json.dumps(rows, ensure_ascii=False, indent=1), "utf-8")
+        log(f"[重启恢复] 已落盘 {len(rows)} 个活跃会话待恢复")
+    except OSError as e:
+        log(f"[重启恢复] 落盘失败（本次重启后需用户发消息触发续接）：{e!r}")
+
+
+def _recover_interrupted_sessions() -> None:
+    """新进程启动时读恢复清单，逐个 --resume 拉起中断会话（12-01 用户需求）。
+
+    每个会话注入 _RECOVERY_PROMPT 让模型从断点继续；群消息提示"已恢复"。
+    处理完即删清单（单次语义）。串行 1.5s 间隔：避免多会话同时冷启动的
+    内存/IO 尖峰。绑定已在 sessions.json（_lookup_session 可查），恢复后
+    转发走正常读泵——飞书侧等 WS 连上自然送达。
+    恢复的会话若其聊天同时有未消化排队（_pending/_msg_queue 纯内存已丢），
+    无需处理——排队内容随重启丢失是既有语义，恢复指令让模型接着干活即可。
+    """
+    if not RECOVERY_FILE.exists():
+        return
+    try:
+        rows = json.loads(RECOVERY_FILE.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        rows = []
+    try:
+        RECOVERY_FILE.unlink()
+    except OSError:
+        pass
+    if not isinstance(rows, list) or not rows:
+        return
+    log(f"[重启恢复] 发现 {len(rows)} 个中断会话，逐个拉起（间隔 1.5s）")
+    for row in rows:
+        chat = row.get("chat_id")
+        sid = row.get("sid")
+        if not chat or not sid:
+            continue
+        # 绑定仍在才恢复（/new /exit 之类让位动作发生在落盘前的场景已被排除；
+        # 双重防御：绑定没了说明会话已被主动终结，跳过）
+        if not _lookup_session(chat):
+            log(f"[重启恢复] chat={chat[-6:]} 绑定已不在（跳过）")
+            continue
+        log(f"[重启恢复] chat={chat[-6:]} 会话 {sid[:8]}… 拉起")
+        threading.Thread(target=run_task, daemon=True,
+                         args=(chat, _RECOVERY_PROMPT)).start()
+        time.sleep(1.5)
+        try:
+            send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
+                            "已自动续接上下文并让 Claude 从断点继续——"
+                            "进度会随后续消息转发，无需重新交代任务。")
+        except Exception:
+            pass
+
+
 def _reboot_self() -> None:
     """异步执行 restart.ps1 重启自身（/reboot yes 的落地线程）。
 
@@ -5247,14 +5321,18 @@ def handle_command(chat_id: str, text: str) -> None:
         # restart.ps1（杀旧实例→间隔 2s→拉起新实例+写 boot_reason.flag=manual），
         # 本进程被杀后回执线程自然消亡；回执先行，确保用户知道指令已受理。
         # 防误触：必须带确认参数 /reboot yes。
+        # 12-01 增：执行前落盘活跃分身清单（_save_recovery_slots）——新进程
+        # 启动时读它主动 --resume 恢复被中断的会话（见 _recover_interrupted_sessions），
+        # 消灭"重启后中断会话静默等用户发消息"的旧语义。
         if arg.strip().lower() != "yes":
-            send_text(chat_id, "♻️ 将重启机器人主进程（分身全部回收，下条消息自动 --resume 续接；"
-                               "飞书收发中断约 10~20 秒，期间消息会丢）。\n"
+            send_text(chat_id, "♻️ 将重启机器人主进程（正在执行的任务会被中断，但重启后"
+                               "会自动续接上下文继续；飞书收发中断约 10~20 秒，期间消息会丢）。\n"
                                "确认执行请回复：/reboot yes\n"
                                "（AI 失效/无响应时也可用本命令自救——命令解析不经过 AI）")
             return
-        send_text(chat_id, "♻️ 收到确认，正在重启机器人（约 10~20 秒后恢复，"
-                           "恢复后会发启动通知，届时发条消息验证）。")
+        _save_recovery_slots()
+        send_text(chat_id, "♻️ 收到确认，正在重启机器人（约 10~20 秒后恢复；"
+                           "被中断的任务会自动续接，无需重新交代）。")
         log(f"[重启命令] chat={chat_id[-6:]} 用户触发重启")
         threading.Thread(target=_reboot_self, daemon=True).start()
     elif cmd == "/tasks":
@@ -6332,6 +6410,13 @@ def main() -> None:
             pass
         for chat, sid in saved.items():
             _start_observer(chat, sid)
+
+    # 重启恢复转发（12-01）：上一轮有活跃分身的会话，主动 --resume 拉起并注入
+    # 继续指令——不等用户发消息（12-01 09:17 /reboot 实锤：两个会话的进行中回合
+    # 被杀后静默 6 分钟+，直到用户发消息才续上；"发条消息"不该是用户的义务）。
+    # 在 ws.start() 前落定：恢复走 run_task 全链路（互斥/读泵/看门狗），
+    # WS 未连也能跑——飞书侧转发等连接建立后自然送达。
+    _recover_interrupted_sessions()
 
     handler = lark.EventDispatcherHandler.builder("", "") \
         .register_p2_im_message_receive_v1(on_message) \
