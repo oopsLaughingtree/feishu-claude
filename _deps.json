@@ -1,0 +1,1148 @@
+{
+"_migrate_state_files": [
+"BASE_DIR",
+"LOGS_DIR",
+"STATE_DIR",
+"_MIGRATE_FILES"
+],
+"_detect_git_bash": [
+"Path",
+"os",
+"shutil",
+"sys"
+],
+"save_names": [
+"NAMES_FILE",
+"_names",
+"_names_lock",
+"json"
+],
+"save_models": [
+"MODELS_FILE",
+"_chat_models",
+"_models_lock",
+"json"
+],
+"save_summaries": [
+"SUMMARY_FILE",
+"_summaries",
+"json"
+],
+"save_chat_types": [
+"STATE_DIR",
+"_chat_types",
+"json"
+],
+"save_listen": [
+"LISTEN_FILE",
+"_listen",
+"_listen_lock",
+"json"
+],
+"save_quiet": [
+"QUIET_FILE",
+"_quiet",
+"json"
+],
+"save_modes": [
+"MODES_FILE",
+"_modes",
+"json"
+],
+"_chat_mode": [
+"PERMISSION_MODE",
+"_modes"
+],
+"save_sessions": [
+"SESSION_FILE",
+"_save_desktop_route",
+"_sessions",
+"_sessions_lock",
+"json"
+],
+"_lookup_session": [
+"_sessions"
+],
+"_chat_work_dir": [
+"Path",
+"WORK_DIR",
+"_sessions"
+],
+"_chat_label": [
+"Path",
+"WORK_DIR",
+"_names",
+"_sessions"
+],
+"_agent_name": [],
+"_chat_name": [
+"CHAT_NAMES_FILE",
+"GetChatRequest",
+"_chat_names",
+"_chat_names_lock",
+"api",
+"json"
+],
+"_mode_label": [
+"_chat_mode"
+],
+"_chat_announcement_text": [
+"_ANNOUNCE_TTL",
+"_announce_cache",
+"_announce_lock",
+"api",
+"time"
+],
+"_task_key": [
+"_sessions"
+],
+"_bind_session": [
+"Path",
+"WORK_DIR",
+"_recycle_chat_sessions",
+"_sessions",
+"_sessions_lock",
+"_stop_observer",
+"datetime",
+"save_sessions",
+"send_text"
+],
+"_mark_terminal_handoff": [
+"HANDOFF_FILE",
+"TERMINAL_HANDOFF_PROMPT",
+"json",
+"log",
+"os",
+"time"
+],
+"_wait_and_drain": [
+"PENDING_TIMEOUT",
+"_mark_terminal_handoff",
+"_pending",
+"_pending_lock",
+"_session_state",
+"run_task",
+"send_text",
+"time"
+],
+"_takeover_running_dialog": [
+"Path",
+"TAKEOVER_ASK_TIMEOUT",
+"_ask_choice",
+"_bind_session",
+"_chat_work_dir",
+"_mark_terminal_handoff",
+"_names",
+"_pending",
+"_pending_lock",
+"_recycle_chat_sessions",
+"_remember_last",
+"_sessions",
+"_summaries",
+"_wait_and_drain",
+"send_text",
+"threading",
+"time"
+],
+"kill_task": [
+"os",
+"subprocess"
+],
+"_kill_orphan_children": [
+"log",
+"subprocess"
+],
+"_active_child_count": [
+"subprocess"
+],
+"log": [
+"LOG_FILE",
+"datetime"
+],
+"_patch_gate": [
+"_PATCH_MIN_INTERVAL",
+"_patch_gate_lock",
+"time"
+],
+"_split_chunks": [
+"MAX_CHUNK"
+],
+"_is_table_sep": [],
+"_md_tables_need_blank": [
+"_is_table_sep"
+],
+"_post_message": [
+"CreateMessageRequest",
+"CreateMessageRequestBody",
+"api",
+"requests",
+"time"
+],
+"send_file": [
+"CreateFileRequest",
+"CreateFileRequestBody",
+"Path",
+"_FILE_TYPE_MAP",
+"_post_message",
+"api",
+"json",
+"send_text"
+],
+"send_text": [
+"SEND_INTERVAL",
+"_post_message",
+"_send_lock",
+"_split_chunks",
+"json",
+"log",
+"time"
+],
+"_send_card": [
+"_post_message",
+"json",
+"log"
+],
+"send_markdown": [
+"SEND_INTERVAL",
+"_md_tables_need_blank",
+"_send_card",
+"_split_chunks",
+"send_text",
+"time"
+],
+"_info_card": [
+"_md_tables_need_blank"
+],
+"_delete_message": [
+"DeleteMessageRequest",
+"api"
+],
+"_LiveReply": [
+"LIVE_PATCH_INTERVAL",
+"MAX_CHUNK",
+"PatchMessageRequest",
+"PatchMessageRequestBody",
+"SEND_INTERVAL",
+"_md_tables_need_blank",
+"_patch_gate",
+"_send_card",
+"_split_chunks",
+"api",
+"json",
+"log",
+"send_markdown",
+"send_text",
+"time"
+],
+"_freeze_choice_card": [
+"PatchMessageRequest",
+"PatchMessageRequestBody",
+"_patch_gate",
+"api",
+"json",
+"log",
+"time"
+],
+"_ask_choice": [
+"_choices",
+"_choices_lock",
+"_freeze_choice_card",
+"_send_card",
+"log",
+"send_text",
+"threading",
+"time"
+],
+"_resolve_choice": [
+"_choices",
+"_choices_lock"
+],
+"_cancel_perm_choice": [
+"_choices",
+"_choices_lock"
+],
+"_safe_md": [],
+"_perm_input_display": [
+"_safe_md",
+"json"
+],
+"_save_pending_perm": [
+"PENDING_PERM_FILE",
+"_pending_perm",
+"_pending_perm_lock",
+"json"
+],
+"_note_pending_perm": [
+"_pending_perm",
+"_pending_perm_lock",
+"_save_pending_perm",
+"time"
+],
+"_clear_pending_perm": [
+"_pending_perm",
+"_pending_perm_lock",
+"_save_pending_perm"
+],
+"_pending_perm_line": [
+"Path",
+"_clear_pending_perm",
+"_pending_perm",
+"_pending_perm_lock",
+"time"
+],
+"_desktop_route": [
+"_last_lock",
+"_last_sessions",
+"_sessions",
+"_sessions_lock"
+],
+"_save_desktop_route": [
+"DESKTOP_ROUTE_FILE",
+"_last_lock",
+"_last_sessions",
+"_sessions",
+"_sessions_lock",
+"json"
+],
+"_desktop_perm_target": [
+"STATE_DIR",
+"_desktop_route",
+"json"
+],
+"_perm_server": [
+"PERM_PORT",
+"_perm_conn",
+"log",
+"socket",
+"threading"
+],
+"_perm_conn": [
+"PERM_ALLOW_WORDS",
+"PERM_DENY_WORDS",
+"PERM_GATE_WAIT",
+"PERM_TIMEOUT",
+"_ask_choice",
+"_clear_pending_perm",
+"_desktop_perm_target",
+"_note_pending_perm",
+"_perm_input_display",
+"_running",
+"_task_key",
+"_trail_push",
+"json",
+"log",
+"send_text"
+],
+"_tool_summary": [],
+"shell_task": [
+"SHELL_TIMEOUT",
+"_chat_work_dir",
+"send_text",
+"subprocess"
+],
+"_chat_idle_timeout": [
+"SESSION_IDLE_TIMEOUT",
+"_idle_timeouts"
+],
+"save_idle_timeouts": [
+"IDLE_TIMEOUTS_FILE",
+"_idle_timeouts",
+"json"
+],
+"save_chat_providers": [
+"CHAT_PROVIDERS_FILE",
+"_chat_providers",
+"json"
+],
+"_chat_provider": [
+"_chat_providers",
+"_providers",
+"_providers_guard",
+"save_chat_providers"
+],
+"_user_msg_line": [
+"json"
+],
+"_write_to_session": [
+"_ROLE_HEADER",
+"_chat_announcement_text",
+"_user_msg_line",
+"time"
+],
+"_recycle_chat_sessions": [
+"_remember_last",
+"_running",
+"_running_lock",
+"kill_task"
+],
+"_remember_last": [
+"LAST_FILE",
+"_last_lock",
+"_last_sessions",
+"_save_desktop_route",
+"_sessions",
+"json",
+"time"
+],
+"_finalize_handover": [
+"_handover_lock",
+"_handovers",
+"_names",
+"_pending",
+"_pending_lock",
+"_recycle_chat_sessions",
+"_remember_last",
+"_sessions",
+"_sessions_lock",
+"save_sessions",
+"send_text",
+"subprocess"
+],
+"_trail_push": [
+"PROGRESS_TRAIL_KEEP",
+"_progress_lock",
+"_trail_push",
+"_trail_settle",
+"time"
+],
+"_trail_settle": [
+"_progress_lock",
+"_trail_settle",
+"time"
+],
+"_trail_render": [
+"time"
+],
+"_api_err_cn": [
+"_API_ERR_CN"
+],
+"_progress_card": [],
+"_patch_progress": [
+"PatchMessageRequest",
+"PatchMessageRequestBody",
+"_patch_gate",
+"_progress_card",
+"api",
+"json",
+"log"
+],
+"_start_progress": [
+"PROGRESS_FRAMES",
+"_progress_card",
+"_progress_loop",
+"_send_card",
+"threading",
+"time"
+],
+"_progress_loop": [
+"PROGRESS_BACKOFF",
+"PROGRESS_FRAMES",
+"PROGRESS_INTERVAL",
+"PROGRESS_TRAIL_RUN",
+"_api_err_cn",
+"_patch_progress",
+"_progress_lock",
+"_trail_render",
+"send_text",
+"time"
+],
+"_stop_progress": [],
+"run_task": [
+"_chat_label",
+"_chat_mode",
+"_lookup_session",
+"_mode_label",
+"_provider_now",
+"_quiet",
+"_running",
+"_running_lock",
+"_session_reader",
+"_session_watchdog",
+"_spawn_claude",
+"_start_progress",
+"_task_key",
+"_write_to_session",
+"send_text",
+"threading",
+"time"
+],
+"_spawn_claude": [
+"BASE_DIR",
+"CLAUDE_EXTRA_ARGS",
+"CLAUDE_PATH",
+"GIT_BASH",
+"PERM_PORT",
+"_agent_name",
+"_chat_label",
+"_chat_mode",
+"_chat_models",
+"_chat_name",
+"_chat_provider",
+"_chat_work_dir",
+"json",
+"os",
+"shlex",
+"subprocess",
+"sys"
+],
+"_session_reader": [
+"CLAUDE_TIMEOUT",
+"FORWARD_TOOLS",
+"_LiveReply",
+"_NO_CHANGE",
+"_api_err_cn",
+"_bind_session",
+"_cancel_perm_choice",
+"_chat_work_dir",
+"_delete_message",
+"_finish_turn",
+"_maybe_summarize",
+"_quiet",
+"_running",
+"_running_lock",
+"_sessions",
+"_sessions_lock",
+"_stop_progress",
+"_tool_summary",
+"_trail_push",
+"_trail_settle",
+"json",
+"log",
+"save_sessions",
+"send_markdown",
+"send_text",
+"threading",
+"time"
+],
+"_finish_turn": [
+"_NO_CHANGE",
+"_chat_label",
+"_chat_mode",
+"_finalize_handover",
+"_handovers",
+"_hud_record",
+"_mode_label",
+"_stop_progress",
+"send_markdown",
+"send_text"
+],
+"_session_watchdog": [
+"CLAUDE_TIMEOUT",
+"_active_child_count",
+"_chat_idle_timeout",
+"_running",
+"_running_lock",
+"kill_task",
+"log",
+"time"
+],
+"_session_cwd": [
+"Path",
+"json"
+],
+"_session_preview": [
+"Path",
+"json"
+],
+"_rel_time": [
+"time"
+],
+"_recent_sessions": [
+"Path",
+"_session_cwd",
+"_session_preview",
+"_sessions",
+"_sessions_lock"
+],
+"_find_session_file": [
+"Path",
+"_session_cwd"
+],
+"_resolve_want": [
+"Path",
+"_find_session_file",
+"_session_cwd"
+],
+"_session_digest": [
+"Path",
+"json"
+],
+"_generate_summary": [
+"BASE_DIR",
+"CLAUDE_PATH",
+"GIT_BASH",
+"Path",
+"SUMMARY_MODEL",
+"_session_digest",
+"_summaries",
+"log",
+"os",
+"save_summaries",
+"subprocess"
+],
+"_maybe_summarize": [
+"_find_session_file",
+"_generate_summary",
+"_summaries",
+"_summarize_lock",
+"_summarizing",
+"threading"
+],
+"_latest_desktop_session": [
+"_recent_sessions"
+],
+"_session_state": [
+"Path",
+"json",
+"time"
+],
+"_session_tail": [
+"Path",
+"_session_tail",
+"_tool_summary",
+"datetime",
+"json",
+"timedelta",
+"timezone"
+],
+"_peek_lines": [
+"Path",
+"_names",
+"_pending_perm_line",
+"_rel_time",
+"_session_state",
+"_session_tail",
+"_sessions",
+"_sessions_lock"
+],
+"_save_observers": [
+"OBSERVE_FILE",
+"_observers",
+"_observers_lock",
+"json"
+],
+"_stop_observer": [
+"_observers",
+"_observers_lock",
+"_save_observers",
+"send_text"
+],
+"_observe_loop": [
+"OBSERVE_REFRESH",
+"PatchMessageRequest",
+"PatchMessageRequestBody",
+"_find_session_file",
+"_md_tables_need_blank",
+"_observers",
+"_observers_lock",
+"_patch_gate",
+"_peek_lines",
+"_save_observers",
+"_send_card",
+"api",
+"json",
+"log",
+"send_markdown",
+"send_text",
+"threading",
+"time"
+],
+"_start_observer": [
+"_observe_loop",
+"_observers",
+"_observers_lock",
+"_save_observers",
+"log",
+"threading"
+],
+"_roster_items": [
+"Path",
+"STATE_DIR",
+"_names",
+"_rel_time",
+"_session_preview",
+"json"
+],
+"_roster_lines": [
+"_roster_items"
+],
+"_roster_card": [
+"_roster_items"
+],
+"_qa_ts_hm": [
+"datetime"
+],
+"_qa_entries": [
+"QA_STORE",
+"_qa_ts_hm",
+"json"
+],
+"_qa_card": [],
+"_qa_lines": [],
+"_qa_answer": [
+"Path"
+],
+"_hud_hist_save": [
+"HUD_HIST_FILE",
+"_hud_hist",
+"json"
+],
+"_hud_save": [
+"HUD_FILE",
+"_hud",
+"json"
+],
+"_hud_metrics_from_result": [
+"time"
+],
+"_hud_base": [
+"_HUD_BASE_MIN"
+],
+"_hud_level": [],
+"_hud_card": [
+"_chat_label",
+"_hud_base",
+"_hud_hist",
+"_hud_level",
+"_hud_lock",
+"datetime"
+],
+"_hud_rebuild": [
+"CreatePinRequest",
+"CreatePinRequestBody",
+"_hud",
+"_hud_card",
+"_hud_fail",
+"_hud_lock",
+"_hud_save",
+"_lookup_session",
+"_send_card",
+"api",
+"log"
+],
+"_hud_patch": [
+"PatchMessageRequest",
+"PatchMessageRequestBody",
+"_hud",
+"_hud_card",
+"_hud_fail",
+"_hud_lock",
+"_hud_rebuild",
+"_lookup_session",
+"_patch_gate",
+"api",
+"json",
+"log"
+],
+"_hud_record": [
+"_HUD_HIST_KEEP",
+"_hud",
+"_hud_hist",
+"_hud_hist_save",
+"_hud_lock",
+"_hud_metrics_from_result",
+"_hud_patch",
+"log",
+"threading"
+],
+"_schedule_load": [
+"SCHEDULE_FILE",
+"json"
+],
+"_schedule_save": [
+"SCHEDULE_FILE",
+"_schedules",
+"json"
+],
+"_schedule_due": [
+"_SCHEDULE_CATCHUP",
+"datetime",
+"time"
+],
+"_schedule_tick": [
+"_NO_CHANGE",
+"_SCHEDULE_LOCK",
+"_chat_label",
+"_quiet",
+"_schedule_due",
+"_schedule_save",
+"_schedules",
+"datetime",
+"log",
+"run_task",
+"send_text",
+"time"
+],
+"_schedule_loop": [
+"_schedule_tick",
+"log",
+"time"
+],
+"_schedule_cmd": [
+"_SCHEDULE_LOCK",
+"_chat_label",
+"_schedule_save",
+"_schedules",
+"datetime",
+"send_text",
+"time"
+],
+"_sanitize_name": [
+"re"
+],
+"_extract_pdf_text": [
+"log"
+],
+"_extract_docx_text": [
+"log"
+],
+"_ingest_file_worker": [
+"GetMessageResourceRequest",
+"_chat_work_dir",
+"_extract_docx_text",
+"_extract_pdf_text",
+"_sanitize_name",
+"api",
+"datetime",
+"dispatch_text",
+"log",
+"send_text"
+],
+"_ingest_message_file": [
+"_ingest_file_worker",
+"json",
+"send_text",
+"threading"
+],
+"_ccswitch_running": [],
+"_providers": [
+"CCSWITCH_DB",
+"json",
+"sqlite3"
+],
+"_provider_now": [
+"CLAUDE_SETTINGS",
+"_providers",
+"json"
+],
+"_session_model": [
+"Path",
+"json"
+],
+"_gateway_models": [
+"json",
+"urllib"
+],
+"_current_endpoint": [
+"CLAUDE_SETTINGS",
+"json"
+],
+"_model_chain": [
+"CLAUDE_SETTINGS",
+"json"
+],
+"_configured_models": [
+"CLAUDE_SETTINGS",
+"json"
+],
+"_recycle_idle_children": [
+"_running",
+"_running_lock",
+"kill_task"
+],
+"_switch_provider": [
+"CCSWITCH_DB",
+"CCSWITCH_SETTINGS",
+"CLAUDE_SETTINGS",
+"_ccswitch_running",
+"_chat_models",
+"_models_lock",
+"_providers",
+"_recycle_idle_children",
+"json",
+"log",
+"save_models",
+"send_text",
+"sqlite3"
+],
+"_resolve_provider_arg": [],
+"_local_provider_cmd": [
+"_chat_provider",
+"_chat_providers",
+"_provider_now",
+"_providers_guard",
+"_recycle_idle_children",
+"_resolve_provider_arg",
+"save_chat_providers",
+"send_text"
+],
+"_expand_cmd": [
+"COMMANDS"
+],
+"handle_command": [
+"CLAUDE_SETTINGS",
+"CLAUDE_TIMEOUT",
+"DeleteMessageRequest",
+"DeletePinRequest",
+"HANDOVER_WAIT",
+"HELP_MD",
+"HELP_TEXT",
+"OBSERVE_REFRESH",
+"PERMISSION_MODES",
+"Path",
+"SESSION_IDLE_TIMEOUT",
+"STATE_DIR",
+"_agent_name",
+"_bind_session",
+"_chat_idle_timeout",
+"_chat_label",
+"_chat_mode",
+"_chat_models",
+"_chat_provider",
+"_chat_types",
+"_chat_work_dir",
+"_configured_models",
+"_current_endpoint",
+"_expand_cmd",
+"_finalize_handover",
+"_find_session_file",
+"_gateway_models",
+"_handover_lock",
+"_handovers",
+"_hud",
+"_hud_fail",
+"_hud_lock",
+"_hud_patch",
+"_hud_rebuild",
+"_hud_save",
+"_idle_timeouts",
+"_info_card",
+"_last_sessions",
+"_latest_desktop_session",
+"_listen",
+"_listen_lock",
+"_local_provider_cmd",
+"_mark_terminal_handoff",
+"_mode_label",
+"_model_chain",
+"_models_lock",
+"_modes",
+"_msg_queue",
+"_msg_queue_lock",
+"_names",
+"_names_lock",
+"_observers",
+"_observers_lock",
+"_peek_lines",
+"_pending",
+"_pending_lock",
+"_provider_now",
+"_providers",
+"_qa_answer",
+"_qa_cache",
+"_qa_card",
+"_qa_entries",
+"_qa_lines",
+"_qa_lock",
+"_quiet",
+"_recent_sessions",
+"_recycle_chat_sessions",
+"_recycle_idle_children",
+"_rel_time",
+"_remember_last",
+"_resolve_want",
+"_roster_card",
+"_roster_lines",
+"_running",
+"_running_lock",
+"_schedule_cmd",
+"_send_card",
+"_session_model",
+"_session_state",
+"_sessions",
+"_sessions_lock",
+"_start_observer",
+"_stop_observer",
+"_summaries",
+"_switch_provider",
+"_takeover_running_dialog",
+"_task_key",
+"_write_to_session",
+"api",
+"datetime",
+"json",
+"kill_task",
+"log",
+"run_task",
+"save_idle_timeouts",
+"save_listen",
+"save_models",
+"save_modes",
+"save_names",
+"save_quiet",
+"save_sessions",
+"send_file",
+"send_markdown",
+"send_text",
+"threading",
+"time"
+],
+"on_message": [
+"ALLOWED_USERS",
+"P2ImMessageReceiveV1",
+"STATE_DIR",
+"_chat_types",
+"_hint_ts",
+"_ingest_message_file",
+"_listen",
+"_listen_lock",
+"_merge_forward_to_prompt",
+"_parent_text_from_message",
+"_ws_ev",
+"datetime",
+"dispatch_text",
+"json",
+"log",
+"save_chat_types",
+"send_text",
+"time"
+],
+"_recall_remember": [
+"_RECALL_KEEP",
+"_recall_lock",
+"_recall_map",
+"time"
+],
+"on_recall": [
+"P2ImMessageRecalledV1",
+"_pending",
+"_pending_lock",
+"_recall_lock",
+"_recall_map",
+"run_task",
+"send_text",
+"threading"
+],
+"_card_text": [
+"_card_text"
+],
+"_parent_text_from_message": [
+"_card_text",
+"json",
+"re"
+],
+"_merge_forward_to_prompt": [
+"_parent_text_from_message",
+"datetime",
+"json"
+],
+"_fetch_quoted_text": [
+"GetMessageRequest",
+"_parent_text_from_message",
+"api",
+"log"
+],
+"_quoted_prompt": [],
+"_run_task_with_quote": [
+"_fetch_quoted_text",
+"_quoted_prompt",
+"run_task"
+],
+"dispatch_text": [
+"STATE_DIR",
+"_choices",
+"_choices_lock",
+"_pending",
+"_pending_lock",
+"_recall_remember",
+"_run_task_with_quote",
+"datetime",
+"handle_command",
+"json",
+"run_task",
+"send_text",
+"shell_task",
+"threading"
+],
+"_card_toast": [],
+"on_app_version": [
+"STATE_DIR",
+"json",
+"send_text"
+],
+"on_card_action": [
+"ALLOWED_USERS",
+"_card_toast",
+"_resolve_choice",
+"_ws_ev",
+"log",
+"time"
+],
+"_enable_tcp_keepalive": [
+"socket"
+],
+"_LarkReconnectWatch": [
+"_ws_reconnect",
+"logging",
+"time"
+],
+"_ws_watchdog": [
+"RECONNECT_STUCK_SECONDS",
+"WATCH_STALE_CONN",
+"WATCH_STALE_IDLE",
+"_desktop_perm_target",
+"_ws_ev",
+"_ws_reconnect",
+"log",
+"os",
+"send_text",
+"time"
+],
+"_boot_notice": [
+"BASE_DIR",
+"BOOT_NOTICE_DELAY",
+"BOOT_NOTICE_THROTTLE",
+"STATE_DIR",
+"_chat_types",
+"json",
+"log",
+"send_text",
+"subprocess",
+"threading",
+"time"
+],
+"main": [
+"ALLOWED_USERS",
+"APP_ID",
+"APP_SECRET",
+"CLAUDE_PATH",
+"CLAUDE_TIMEOUT",
+"FORWARD_TOOLS",
+"GIT_BASH",
+"OBSERVE_FILE",
+"PERMISSION_MODE",
+"PERMISSION_MODES",
+"WORK_DIR",
+"_boot_notice",
+"_kill_orphan_children",
+"_observe_saved",
+"_perm_server",
+"_save_desktop_route",
+"_schedule_load",
+"_schedule_loop",
+"_sessions",
+"_sessions_lock",
+"_start_observer",
+"_ws_watchdog",
+"lark",
+"log",
+"on_app_version",
+"on_card_action",
+"on_message",
+"on_recall",
+"save_sessions",
+"send_text",
+"sys",
+"threading"
+]
+}
