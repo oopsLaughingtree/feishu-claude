@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # selfcheck 的布局断言/纯函数提取按全部模块做——函数迁去子模块后提取
 # 逻辑必须感知新文件，否则 got != WANTED_FUNCS 假报失败。
 SOURCES = ["bot.py", "bot_paths.py", "bot_messaging.py", "bot_progress.py",
-           "bot_cards.py", "bot_sessions.py", "notify.py", "perm_mcp.py",
+           "bot_cards.py", "bot_sessions.py", "bot_hud.py", "notify.py", "perm_mcp.py",
            "perm_gate.py", "task_mcp.py"]
 
 failures: list = []
