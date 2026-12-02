@@ -1827,6 +1827,13 @@ def _write_to_session(slot: dict, text: str) -> bool:
         slot["last_event"] = time.time()
         slot["turn_start"] = time.time()
         slot["in_turn"] = True
+        # 插话回合标记（12-02）：状态卡已在转=这是一次插话而非新任务。记录当前
+        # 卡代数快照——插话回合的 result 在 _finish_turn 里据此不定格主卡
+        # （避免"✅完成 0s"把还在跑的大任务卡吃掉）
+        if slot.get("p_thread") is not None:
+            slot["p_interrupt"] = slot.get("p_card_seq")
+        else:
+            slot.pop("p_interrupt", None)
         # 新消息清上一回合的末文本块（_finish_turn 兜底用）：本回合的回复只会
         # 出现在这条消息之后的 assistant 块里，不清会把旧回合答案重发一遍
         slot["last_text_block"] = ""
@@ -2118,6 +2125,9 @@ def _start_progress(chat_id: str, slot: dict, note: str = "") -> None:
     slot["p_err"] = False
     slot["p_final"] = None
     slot["p_final_ok"] = False
+    # 卡代数（12-02 插话回合区分）：每次起卡 +1；_write_to_session 在卡转着时
+    # 注入会把 p_interrupt 记为当前代数——代数匹配的 result 才是插话回合
+    slot["p_card_seq"] = (slot.get("p_card_seq") or 0) + 1
     slot["p_stop"] = threading.Event()
     slot["p_thread"] = threading.Thread(target=_progress_loop, args=(chat_id, slot),
                                         daemon=True)
@@ -2456,6 +2466,13 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                         slot["p_stage"] = "🧠 思考中"
                     elif dtype == "text_delta" and d.get("text"):
                         slot["p_stage"] = "✍️ 生成回复"
+                        if slot.pop("q_switch_freeze", None) and live is not None:
+                            # 回合进行中切了 /quiet（/quiet 命令打的标记）：
+                            # 流式卡立即定格收尾（已渲染部分定格，补发成块全文），
+                            # 后续增量不再喂——呈现交给状态卡
+                            if not live.close():
+                                send_markdown(chat_id, slot.get("last_text_block") or "")
+                            live = None
                         if chat_id not in _quiet:
                             if live is None:
                                 live = _LiveReply(chat_id)
@@ -2622,7 +2639,22 @@ def _finish_turn(chat_id: str, result: dict, last_text: str, slot: dict) -> None
             line += "\n⚠️ 疑似供应商额度耗尽/限流——/provider 查看并切换。"
     # 完成回执优先定格进 quiet 状态卡（转圈卡就此收口，豆包式体验）；没有活动
     # 状态卡（非 quiet / 发卡失败）照旧发文本回执，信息不丢；卡定格失败时由
-    # 刷帧线程拿 fallback 文本补一句
+    # 刷帧线程拿 fallback 文本补一句。
+    # 插话回合区分（12-02）：状态卡转着时注入的消息=插话——插话回合的 result
+    # 不定格主卡（"✅完成 0s"吃掉还在跑的大任务卡且永不复活的 bug），主卡继续
+    # 转，插话的回复照常发。
+    is_interrupt = slot.pop("p_interrupt", None) == slot.get("p_card_seq") \
+        and slot.get("p_thread") is not None
+    if is_interrupt:
+        # 插话回合：回复照发（milestone 暂挂的也放行——插话回合不会有后续 tool_use）
+        if final_text and final_text != last_text:
+            send_markdown(chat_id, final_text)
+        pending = slot.pop("p_milestone_pending", None)
+        if pending:
+            send_markdown(chat_id, pending)
+        send_text(chat_id, "💬 插话已回复（主任务继续中，状态卡保持跟踪）")
+        _hud_record(chat_id, slot, result)
+        return   # 插话回合结束：不定格主卡、不触发 mode 退役检查（主任务还要用）
     summary = f"耗时 {dur:.1f}s · {turns} 轮对话" + (f" · ${cost:.3f}" if cost else "")
     if not _stop_progress(chat_id, slot,
                           "⚠️ 异常结束" if is_err else "✅ 完成", summary,
@@ -5595,11 +5627,26 @@ def handle_command(chat_id: str, text: str) -> None:
     elif cmd == "/quiet":
         _quiet.add(chat_id)
         save_quiet()
-        send_text(chat_id, "🔕 本聊天已开启静默模式：思考过程和工具调用不再实时转发。"
-                           "每条消息改为发一张「思考中…」状态卡——转圈动画+已耗时+当前阶段"
-                           "（思考/工具/生成回复），回合一结束卡上定格「✅ 完成」，"
-                           "结果随即以 markdown 卡片推送（渲染标题/列表/表格/代码块）；"
-                           "权限确认卡片照常弹。/unquiet 恢复实时转发（仅本聊天生效）。")
+        # 进行中回合的呈现切换（12-02 用户需求：工作中切 quiet 要立刻起状态卡）：
+        # ① 给本聊天所有进行中的分身起状态卡（原语义下一条消息才起）
+        # ② 正在流式渲染的 live 卡由 reader 处理（live 变量在 reader 局部，通过
+        #    slot 标记通知它冻结并定格——见 stream_event 分支的 q_switch 检查）
+        started = 0
+        with _running_lock:
+            for slot in _running.values():
+                if slot.get("chat_id") == chat_id and slot.get("proc") \
+                        and slot["proc"].poll() is None:
+                    slot["q_switch_freeze"] = True   # 通知 reader：冻结流式卡
+                    _start_progress(chat_id, slot)
+                    started += 1
+        tip = "🔕 本聊天已开启静默模式：思考过程和工具调用不再实时转发。" \
+              "每条消息改为发一张「思考中…」状态卡——转圈动画+已耗时+当前阶段" \
+              "（思考/工具/生成回复），回合一结束卡上定格「✅ 完成」，" \
+              "结果随即以 markdown 卡片推送（渲染标题/列表/表格/代码块）；" \
+              "权限确认卡片照常弹。/unquiet 恢复实时转发（仅本聊天生效）。"
+        if started:
+            tip += f"\n· 已为本聊天 {started} 个进行中的任务补起状态卡（原流式卡定格收尾）"
+        send_text(chat_id, tip)
     elif cmd == "/unquiet":
         _quiet.discard(chat_id)
         save_quiet()
