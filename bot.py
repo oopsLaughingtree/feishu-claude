@@ -4879,6 +4879,80 @@ def _recovery_loop() -> None:
             log(f"[重启恢复] 周期落盘异常（下轮重试）：{e!r}")
 
 
+# ---------------- 任务进展更新看门狗（12-02 用户需求：长程任务忘更新进展） ----------------
+# 12-02 数据实锤：agent 建任务很积极（create 4 次），前段更新密集，但长程后段
+# update 间隔失控（e5469438 最长 764.8 分钟、29c1a8a3 541.7 分钟）——上下文越长
+# 任务工具 description 的注意力权重越稀释，模型"埋头干活忘了汇报"。Skill/提示词
+# 约束与稀释同机制（注意力问题），靠不住；结构化兜底=bot 看门狗检测"有进行中
+# 任务 + 超时未更新 + 分身仍在跑"三条件，往分身 stdin 注入轻提醒（工具间隙
+# 注入机制现成）。提醒是"拍肩膀"不是门禁——模型不配合也不阻塞任务。
+TASK_UPDATE_REMIND_MIN = 30    # 进行中任务的无更新阈值（分钟）
+_TASK_REMIND_GAP = 15 * 60     # 两次提醒的最小间隔（秒）：避免每轮 tick 都催
+_TASK_REMIND_TEXT = ("[任务跟踪提醒] 你有进行中的飞书任务（{summary}）已 {mins:.0f} 分钟"
+                     "未更新进展。现在用 update_task 补一条当前状态（一句话即可），"
+                     "然后继续工作。此提醒由外部系统自动触发，不用回复用户。]")
+
+
+def _agent_task_rows(chat_id: str) -> list:
+    """读本聊天的 agent 任务登记表（task_mcp.py 维护的 data/agent_tasks/<chat>.json）。"""
+    try:
+        rows = json.loads((STATE_DIR / "agent_tasks" / f"{chat_id}.json")
+                          .read_text("utf-8"))
+        return rows if isinstance(rows, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _task_remind_loop() -> None:
+    """任务进展提醒看门狗（12-02）：每 60s 扫一轮全部运行中分身。
+
+    三条件齐才提醒：①登记表有进行中任务 ②距上次提醒 ≥15 分钟
+    ③分身正在跑回合（in_turn——空闲时不催，催了也没人读）。
+    依赖：task_mcp 的 update_task/complete_task 只写登记表 status/时间戳，
+    "最近更新时刻"没有单独记录——用登记表整文件 mtime 近似（该聊天任何
+    任务工具调用都会碰这个文件，mtime 足够灵敏）。"""
+    while True:
+        time.sleep(60)
+        now = time.time()
+        with _running_lock:
+            candidates = [(s.get("chat_id"), s) for s in _running.values()
+                          if s.get("chat_id") and s.get("proc") is not None
+                          and s.get("in_turn")]
+        for chat_id, slot in candidates:
+            try:
+                rows = _agent_task_rows(chat_id)
+                open_tasks = [r for r in rows
+                              if (r.get("status") or "todo") != "done"]
+                if not open_tasks:
+                    continue
+                reg = STATE_DIR / "agent_tasks" / f"{chat_id}.json"
+                last_touch = reg.stat().st_mtime if reg.exists() else 0
+                idle_min = (now - last_touch) / 60
+                if idle_min < TASK_UPDATE_REMIND_MIN:
+                    continue
+                if now - slot.get("p_task_remind_ts", 0) < _TASK_REMIND_GAP:
+                    continue
+                summary = (open_tasks[-1].get("summary") or "未命名任务")
+                payload = json.dumps({"type": "user", "message": {"role": "user",
+                                     "content": [{"type": "text",
+                                                  "text": _TASK_REMIND_TEXT.format(
+                                                      summary=summary, mins=idle_min)}]}},
+                                    ensure_ascii=False) + "\n"
+                proc = slot["proc"]
+                try:
+                    with slot["wlock"]:
+                        proc.stdin.write(payload)
+                        proc.stdin.flush()
+                    slot["p_task_remind_ts"] = now
+                    slot["last_event"] = time.time()
+                    log(f"[任务提醒] chat={chat_id[-6:]} 任务「{summary[:30]}」"
+                        f"{idle_min:.0f} 分钟未更新，已注入提醒")
+                except (BrokenPipeError, OSError, ValueError):
+                    continue
+            except Exception as e:
+                log(f"[任务提醒] chat={chat_id[-6:]} 检查异常（下轮重试）：{e!r}")
+
+
 def _reboot_self() -> None:
     """异步执行 restart.ps1 重启自身（/reboot yes 的落地线程）。
 
@@ -6639,6 +6713,7 @@ def main() -> None:
     # 恢复清单周期兜底（12-02）：每 10s 落盘活跃分身快照——看门狗自杀/崩溃死得
     # 突然落不了盘，自愈拉起的新进程靠这份 ≤10s 旧的快照恢复中断会话保持转发
     threading.Thread(target=_recovery_loop, daemon=True).start()
+    threading.Thread(target=_task_remind_loop, daemon=True).start()
     print("   等待消息中…（Ctrl+C 退出）")
     _boot_notice()   # 重启完成通知（后台延时发私聊，只报一声，不影响主流程）
     ws.start()  # 阻塞，断线自动重连
