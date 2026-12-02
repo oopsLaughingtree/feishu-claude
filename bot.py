@@ -2101,15 +2101,26 @@ def _patch_progress(slot: dict, title: str, md: str) -> bool:
 
 
 def _start_progress(chat_id: str, slot: dict, note: str = "") -> None:
-    """quiet 聊天收到消息：起一张「思考中」状态卡（已有活动卡则不重复起）。
+    """quiet 聊天收到消息：起一张「思考中」状态卡。
 
-    同一回合适用中追加的消息不另起新卡（一张卡代表"这个聊天有任务在跑"，
-    result 到点统一定格）。发卡失败就静默放弃——quiet 的结果推送不受影响。
-    note 随首帧展示（新起进程时放"续接 xxx · 模式"等一次性信息，省一条回执）。
+    12-02 用户需求：每次发消息都重发一张**新卡**（旧卡定格保留在聊天流里可回溯），
+    新卡既是"这条消息已收到"的回执（原语义一张卡只代表"有活干"，插话后用户
+    不知道消息是否送达——卡是转的但那是上一条消息的），也是新回合的活动窗口。
+    旧卡先定格收尾（幂等），新卡另起。发卡失败就静默放弃——quiet 的结果推送
+    不受影响。note 随首帧展示（新起进程时放"续接 xxx · 模式"等一次性信息）。
     """
     cur = slot.get("p_thread")
     if cur is not None and cur.is_alive():
-        return
+        # 已有活动卡：先定格收尾并**等旧线程退完**（12-02 每消息一卡——
+        # 不能简单 set 后立即覆盖共享状态：_stop_progress 置的 p_final 会被
+        # 下面的重置擦掉（旧线程醒来读不到终态，旧卡永远定格不了），且
+        # p_stop/p_thread 的覆盖会让旧线程退出时抹掉新线程引用。join 旧线程
+        # （它的定格 patch ≤5s 超时兜底）后再起新卡，两个生命周期彻底隔离）
+        _stop_progress(chat_id, slot, "⏸ 已切换", "新消息已收到，见下方新卡")
+        try:
+            cur.join(timeout=6)
+        except RuntimeError:
+            pass
     slot["p_stage"] = "🧠 思考中"
     slot["p_tool_n"] = 0
     slot["p_retry_n"] = 0
@@ -2144,21 +2155,29 @@ def _progress_loop(chat_id: str, slot: dict) -> None:
     """
     next_t = time.time() + PROGRESS_INTERVAL
     i = 0
+    my_stop = slot["p_stop"]   # 本线程的 Event 引用（12-02 每消息一卡后，slot 上的
+                               # p_stop 会被下一张卡覆盖——终态判断必须用自己的）
+    my_seq = slot.get("p_card_seq")
     while True:
-        if slot["p_stop"].wait(max(0.01, next_t - time.time())):
+        if my_stop.wait(max(0.01, next_t - time.time())):
             # 终态唤醒：单写者定格（此前帧 patch 已串行完成，顺序天然正确）
             final = slot.get("p_final")
             if final:
                 ok = _patch_progress(slot, final[0], final[1])
-                slot["p_final_ok"] = ok
-                if not ok and final[2]:
-                    send_text(chat_id, final[2])   # 定格失败且带了兜底文案：文本补一句
-            slot["p_thread"] = None
+                if slot.get("p_card_seq") == my_seq:
+                    slot["p_final_ok"] = ok
+                    if not ok and final[2]:
+                        send_text(chat_id, final[2])   # 定格失败且带了兜底文案：文本补一句
+            # 退出清 p_thread：只在自己是现任线程时清（12-02 每消息一卡——
+            # 旧线程定格期间新卡可能已起，清了会把新线程引用抹掉）
+            if slot.get("p_card_seq") == my_seq:
+                slot["p_thread"] = None
             return
         next_t += PROGRESS_INTERVAL
         proc = slot.get("proc")
         if proc is not None and proc.poll() is not None:
-            slot["p_thread"] = None   # 进程退出：读泵收尾消息即到，不抢戏
+            if slot.get("p_card_seq") == my_seq:
+                slot["p_thread"] = None   # 进程退出：读泵收尾消息即到，不抢戏
             return
         i += 1
         stage = slot.get("p_stage") or "🧠 思考中"
