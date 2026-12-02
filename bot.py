@@ -4747,10 +4747,15 @@ _RECOVERY_PROMPT = ("[重启恢复] 机器人主进程刚完成重启，上一�
 
 
 def _save_recovery_slots() -> None:
-    """重启前落盘活跃分身清单（/reboot 触发时调用；崩溃场景靠不了，接受）。
+    """落盘活跃分身清单。两个触发点：/reboot yes（主动重启前）+ 周期兜底。
 
-    记录 bot 侧视角的会话归属：chat_id → sid。转录悬空回合由 CLI --resume
-    自动修补（<synthetic>），这里只管"哪些会话需要拉起来"。"""
+    周期兜底（12-02 用户需求：看门狗自杀/崩溃场景也要恢复转发）：0dead41 的
+    原版只在 /reboot 时落盘，看门狗 os._exit 死得突然落不了盘——12-02 03:03
+    半开判死自杀实证：021bc4 回合进行中被杀，03:04 自愈启动零恢复日志，会话
+    静默。修复=_recover_loop 每 10s 把当前活跃清单写盘（原子写）。进程随时
+    死掉，盘上最多有 10s 前的快照——恢复会话集合可能略旧（10s 内新起的会话
+    漏恢复）与略新（刚结束的会话被多恢复一次——恢复指令让模型自查断点，多
+    跑一次无副作用），都可接受。/reboot 路径仍走即时落盘（零延迟精确）。"""
     rows = []
     with _running_lock:
         for slot in _running.values():
@@ -4760,10 +4765,13 @@ def _save_recovery_slots() -> None:
             rows.append({"chat_id": slot.get("chat_id"), "sid": sid,
                          "in_turn": bool(slot.get("in_turn"))})
     if not rows:
-        return
+        # 空清单也写（空 JSON 数组）：覆盖旧的清单——上一轮的会话已全部结束，
+        # 周期兜底场景不能留下陈旧清单让下次启动误恢复已终结的会话
+        rows = []
     try:
-        RECOVERY_FILE.write_text(json.dumps(rows, ensure_ascii=False, indent=1), "utf-8")
-        log(f"[重启恢复] 已落盘 {len(rows)} 个活跃会话待恢复")
+        tmp = RECOVERY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=1), "utf-8")
+        os.replace(tmp, RECOVERY_FILE)
     except OSError as e:
         log(f"[重启恢复] 落盘失败（本次重启后需用户发消息触发续接）：{e!r}")
 
@@ -4791,6 +4799,7 @@ def _recover_interrupted_sessions() -> None:
     if not isinstance(rows, list) or not rows:
         return
     log(f"[重启恢复] 发现 {len(rows)} 个中断会话，逐个拉起（间隔 1.5s）")
+    n_idle = 0   # 落盘快照里就非 in_turn 的（周期兜底场景：会话刚收尾进程还在驻留）
     for row in rows:
         chat = row.get("chat_id")
         sid = row.get("sid")
@@ -4801,16 +4810,41 @@ def _recover_interrupted_sessions() -> None:
         if not _lookup_session(chat):
             log(f"[重启恢复] chat={chat[-6:]} 绑定已不在（跳过）")
             continue
+        # 周期兜底快照的固有模糊：快照≤10s 旧，快照里非 in_turn 的会话大概率
+        # 已自然收尾（进程驻留着，回合跑完了）——恢复它们会让模型多跑一次
+        # "断点检查"回合。半开判死多发于静默期，静默期驻留进程通常是闲置的；
+        # 按快照原样恢复仍是最稳语义（宁可多查一次不断任务），仅对非 in_turn
+        # 的恢复提示措辞轻一点（不吓人）
         log(f"[重启恢复] chat={chat[-6:]} 会话 {sid[:8]}… 拉起")
         threading.Thread(target=run_task, daemon=True,
                          args=(chat, _RECOVERY_PROMPT)).start()
-        time.sleep(1.5)
+        if row.get("in_turn"):
+            time.sleep(1.5)
+            try:
+                send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
+                                "已自动续接上下文并让 Claude 从断点继续——"
+                                "进度会随后续消息转发，无需重新交代任务。")
+            except Exception:
+                pass
+        else:
+            n_idle += 1
+    if n_idle:
+        log(f"[重启恢复] 其中 {n_idle} 个快照时非运行态（大概率已自然收尾，"
+            "仍拉起让模型自查断点）")
+
+
+def _recovery_loop() -> None:
+    """恢复清单周期兜底线程（12-02）：每 10s 落盘一次活跃分身快照。
+
+    覆盖看门狗自杀/崩溃等"死得突然"的重启场景——进程死时盘上有 ≤10s 旧的
+    快照，自愈拉起的新进程 _recover_interrupted_sessions 读它恢复中断会话。
+    /reboot 路径仍走即时落盘（精确零延迟）。"""
+    while True:
+        time.sleep(10)
         try:
-            send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
-                            "已自动续接上下文并让 Claude 从断点继续——"
-                            "进度会随后续消息转发，无需重新交代任务。")
-        except Exception:
-            pass
+            _save_recovery_slots()
+        except Exception as e:
+            log(f"[重启恢复] 周期落盘异常（下轮重试）：{e!r}")
 
 
 def _reboot_self() -> None:
@@ -6555,6 +6589,9 @@ def main() -> None:
         threading.Thread(target=_ws_watchdog, daemon=True).start()
     _schedule_load()   # 定时任务（持久化调度表，重启不丢；错过的在补跑窗口内补一次）
     threading.Thread(target=_schedule_loop, daemon=True).start()
+    # 恢复清单周期兜底（12-02）：每 10s 落盘活跃分身快照——看门狗自杀/崩溃死得
+    # 突然落不了盘，自愈拉起的新进程靠这份 ≤10s 旧的快照恢复中断会话保持转发
+    threading.Thread(target=_recovery_loop, daemon=True).start()
     print("   等待消息中…（Ctrl+C 退出）")
     _boot_notice()   # 重启完成通知（后台延时发私聊，只报一声，不影响主流程）
     ws.start()  # 阻塞，断线自动重连
