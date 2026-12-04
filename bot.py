@@ -3902,7 +3902,7 @@ def _schedule_loop() -> None:
 
 def _schedule_cmd(chat_id: str, arg: str) -> None:
     """/schedule 命令入口（独立函数便于单测打桩）。
-    注册：daily 08:30 <prompt> / every 30m <prompt>；管理：list / del <id> / off|on <id>。"""
+    注册：daily 08:30 <prompt> / every 30m <prompt>；管理：list / edit <id> … / del <id> / off|on <id>。"""
     parts2 = arg.split(None, 2)
     sub = parts2[0].lower() if parts2 else ""
     if sub == "every":
@@ -4004,7 +4004,101 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
                 lines.append(f"{mark} #{r['id']} 每天 {r['hhmm']} → {label}｜上次 {last}\n"
                              f"    {pv}")
         send_text(chat_id, "⏰ 定时任务（共 %d 条）\n\n%s\n\n"
-                           "管理：/schedule off|on|del <序号>" % (len(rows), "\n".join(lines)))
+                           "管理：/schedule off|on|del|edit <序号>" % (len(rows), "\n".join(lines)))
+    elif sub in ("edit", "change"):
+        # 编辑任务（12-04 用户需求）：改时间/间隔/prompt，不换 id——last_run 保留，
+        # 当天已跑过的不会因编辑而重复触发。三种形态：
+        #   /schedule edit <id> daily 08:30 <prompt>   换成 daily 定时
+        #   /schedule edit <id> every 30m <prompt>     换成 every 间隔
+        #   /schedule edit <id> prompt <新内容>         只改内容（时间不变）
+        #   /schedule edit <id> daily 08:30            只改时间（prompt 不变）
+        try:
+            tid = int(parts2[1])
+        except (IndexError, ValueError):
+            send_text(chat_id, "用法：/schedule edit <序号> daily 08:30 <新内容>\n"
+                               "　　　/schedule edit <序号> every 30m <新内容>\n"
+                               "　　　/schedule edit <序号> prompt <只改内容>\n"
+                               "　　　/schedule edit <序号> daily 08:30 <只改时间>")
+            return
+        spec = (parts2[2].split(None, 1)[0].lower()
+                if len(parts2) > 2 and parts2[2].strip() else "")
+        with _SCHEDULE_LOCK:
+            hit = next((r for r in _schedules if r.get("id") == tid), None)
+        if not hit:
+            send_text(chat_id, f"❌ 没有找到 #{tid}（/schedule list 查看序号）。")
+            return
+        if spec == "prompt":
+            # 只改内容：时间/间隔不动。arg="edit <id> prompt <新内容>"，
+            # 新内容=arg 去掉前三个词
+            words = arg.split(None, 3)
+            new_prompt = words[3].strip() if len(words) > 3 else ""
+            if not new_prompt:
+                send_text(chat_id, "❌ 缺少新内容：/schedule edit <序号> prompt <新内容>")
+                return
+            with _SCHEDULE_LOCK:
+                hit["prompt"] = new_prompt
+                _schedule_save()
+            old = f"每天 {hit['hhmm']}" if hit.get("kind") != "every" else \
+                f"每 {hit['interval_min']} 分钟"
+            send_text(chat_id, f"✏️ 任务 #{tid} 内容已更新（{old} 不变）\n"
+                               f"「{new_prompt[:60]}{'…' if len(new_prompt) > 60 else ''}」")
+            return
+        if spec not in ("daily", "every"):
+            send_text(chat_id, "❌ 编辑形态应为 daily / every / prompt")
+            return
+        # parts2 = ["edit", "<id>", "<spec> <时间/间隔> [新内容]"]（maxsplit=2）
+        # time/间隔与新内容都在 parts2[2] 的 spec 词之后
+        rest2 = (parts2[2].split(None, 1)[1] if len(parts2) > 2
+                 and len(parts2[2].split(None, 1)) > 1 else "")
+        if not rest2:
+            send_text(chat_id, f"❌ 参数不全：/schedule edit <序号> {spec} <时间/间隔> [新内容]\n"
+                               "（省略新内容 = 只改时间/间隔，prompt 保留）")
+            return
+        spec_words = rest2.split(None, 1)
+        time_spec = spec_words[0]
+        new_prompt = spec_words[1].strip() if len(spec_words) > 1 else ""
+        with _SCHEDULE_LOCK:
+            if spec == "daily":
+                try:
+                    h, m = (int(x) for x in time_spec.split(":"))
+                    if not (0 <= h < 24 and 0 <= m < 60):
+                        raise ValueError
+                except ValueError:
+                    send_text(chat_id, f"❌ 时间格式不对：{time_spec}（应为 HH:MM）")
+                    return
+                hit.update({"kind": "daily", "hhmm": f"{h:02d}:{m:02d}",
+                            "prompt": new_prompt or hit["prompt"]})
+                hit.pop("interval_min", None)
+                hit.pop("last_run_ts", None)
+                period = f"每天 {h:02d}:{m:02d}"
+            else:   # every
+                try:
+                    ts_ = time_spec.lower()
+                    if ts_.endswith("h"):
+                        interval_min = int(ts_[:-1]) * 60
+                    elif ts_.endswith("m"):
+                        interval_min = int(ts_[:-1])
+                    else:
+                        raise ValueError
+                    if not (1 <= interval_min <= 24 * 60):
+                        raise ValueError
+                except ValueError:
+                    send_text(chat_id, f"❌ 间隔格式不对：{time_spec}（应为 Nm 或 Nh）")
+                    return
+                hit.update({"kind": "every", "interval_min": interval_min,
+                            "prompt": new_prompt or hit["prompt"],
+                            "last_run_ts": time.time()})   # 编辑后重新起拍：从现在起算新间隔
+                hit.pop("hhmm", None)
+                period = f"{interval_min} 分钟" if interval_min < 60 else f"{interval_min // 60} 小时"
+            _schedule_save()
+        show_prompt = hit["prompt"]
+        send_text(chat_id, f"✏️ 任务 #{tid} 已编辑：{period}\n"
+                           f"「{show_prompt[:60]}{'…' if len(show_prompt) > 60 else ''}」\n"
+                           "· last_run 保留（当天已跑的 daily 不会重复触发）"
+                           if spec == "daily" else
+                           f"✏️ 任务 #{tid} 已编辑：每 {period}\n"
+                           f"「{show_prompt[:60]}{'…' if len(show_prompt) > 60 else ''}」\n"
+                           "· 间隔从现在重新起算")
     elif sub in ("del", "rm"):
         try:
             tid = int(parts2[1])
