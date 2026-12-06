@@ -145,6 +145,7 @@ PERM_PORT = int(os.environ.get("FEISHU_PERM_PORT", "37921"))     # 与 perm_mcp.
 PERM_TIMEOUT = int(os.environ.get("PERM_TIMEOUT_SECONDS", "0"))  # 等用户确认权限的上限（秒），0=不限时（与桌面终端一致）
 PERM_GATE_WAIT = int(os.environ.get("PERM_GATE_WAIT", "300"))    # 桌面权限卡等待上限（秒）；超时不答复，回退桌面终端弹框
 TAKEOVER_ASK_TIMEOUT = 60  # 接管运行中会话时等用户选卡片选项的上限（秒），超时默认排队
+RELAY_PORT = int(os.environ.get("FEISHU_RELAY_PORT", "37922"))   # 与 relay_mcp.py 约定的本地端口（跨会话转投通道）
 
 SESSION_FILE = STATE_DIR / "sessions.json"
 MAX_CHUNK = 3500      # 单条飞书消息最大字符数，超长自动分段
@@ -166,6 +167,7 @@ HELP_TEXT = """📖 命令列表
 /observe [序号|会话ID|latest|last] — 实时观察：转录有动静自动刷新快照卡片（last=上次让出的会话；观察中再 /ob 同一会话 = 重发新卡刷回底部）
 /unobserve — 停止实时观察
 /roster [项目关键字] — 花名册：查所有上过线的 Claude 窗口/分身（名字·完整ID·最近动静·桌面或飞书）
+/msg <群名> <内容> — 跨会话转投：给目标群的分身发消息（必达，睡眠分身自动拉起；不带参数列可用目标）
 /qa [序号|关键字] — 问答档案：当前绑定会话的提问历史（列表/过滤，/qa <序号> 重读完整回答）
 /hud [on|off] — 会话监控 HUD：置顶区常驻卡显示 Context/缓存/首响/吞吐（带基线），劣化变黄红给建议
 /schedule daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天会话（探索日报等）；every Nm <指令> = 间隔监控（无变化静默不汇报）；list/off/on/del 管理
@@ -215,7 +217,8 @@ HELP_MD = """**🧩 会话管理**
 - **/model** [序号|名称|reset] — 查看/切换本聊天的模型（只列 cc-switch 已配置的模型；reset 回退全局默认）
 - **/cwd** [路径] — 查看/切换 Claude 的工作目录
 - **/file** [路径] — 把本地文件作为文件消息发进本聊天（相对路径相对工作目录）
-- **/roster** [项目关键字] — 花名册：所有上过线的 Claude 窗口/分身（名字·完整ID·最近动静·桌面或飞书），SessionStart hook 自动登记
+- **/roster** [项目关键字] — 花名册：所有上过线的 Claude 窗口/分身（群名·feishu 名·在线状态·完整 ID·最近动静）
+- **/msg** <群名> <内容> — 跨会话转投：给目标群的分身发消息（**必达**——睡眠分身自动拉起；Agent 侧同款能力为 send_to_chat 工具）
 - **/qa** [序号|关键字] — 问答档案：当前绑定会话的提问历史，每回合自动记录（Stop hook）；/qa 看列表、/qa <关键字> 过滤、/qa <序号> 从转录重读完整回答
 - **/hud** [on|off] — 会话监控 HUD：置顶区常驻卡片显示 Context 占用/缓存命中/首响/吞吐（带本会话基线），劣化自动变黄红并给建议（/compact 等），回合结束自动刷新
 - **/schedule** daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天绑定的会话（探索日报）；**every 30m <指令>** — 间隔监控：每 N 分钟检查一次，无变化只回 [NO-CHANGE] 静默不汇报，变了才详细汇报（建议配 /quiet）；/schedule list 查看，off|on 暂停恢复，del 删除
@@ -1692,6 +1695,163 @@ def _perm_conn(conn) -> None:
             pass
 
 
+# ---------------- 跨会话转投（12-06 用户定调：按群名寻址） ----------------
+# 背景（roster 144 sid 实测）：SendMessage 是"当前进程"注册表寻址——目标分身闲置
+# 回收（常态）就报 "No agent named … is reachable"；分身拿 roster 的 sid 当收件人
+# 更是维度错配。bot 是唯一握有"唤醒通道"的一方：往目标聊天 run_task 一条消息，
+# 分身即被 --resume 拉起、内容必达。群名（用户组织的协作单位，每群唯一、人话）
+# 做寻址主键：feishu-agent 名/会话名为辅，工作目录降级为 /roster 的过滤参数。
+# 两个入口共用本通道：/msg 命令（用户侧）+ relay_mcp.py（分身侧 MCP 工具）。
+
+def _match_relay_target(target: str, agents: list) -> tuple:
+    """纯逻辑（可单测）：目标名 → 聊天。agents = [(chat_id, 群名, agent名, 会话名)]。
+    优先级：agent 名精确 > 群名精确 > 会话名精确 > 群名/agent 前缀唯一命中。
+    返回 (chat_id, 显示名, None)；不中 (None, None, 候选名列表)。"""
+    t = (target or "").strip()
+    if not t:
+        return None, None, []
+    tl = t.lower()
+    for prio in (2, 1, 3):   # agent 名 → 群名 → 会话名
+        for chat, gname, aname, sname in agents:
+            n = {1: gname, 2: aname, 3: sname}[prio]
+            if n and n.lower() == tl:
+                return chat, n, None
+    hits = []
+    for chat, gname, aname, sname in agents:
+        for n in (gname, aname):
+            if n and n.lower().startswith(tl):
+                hits.append((chat, n))
+                break
+    if len(hits) == 1:
+        return hits[0][0], hits[0][1], None
+    return None, None, sorted({n for _c, n in hits})
+
+
+def _relay_agents() -> list:
+    """可选目标清单：当前绑定着会话的聊天（协作对象 = 有分身可唤醒的群）。
+    群名走 _chat_name（API+缓存，单聊/失败返回 ""——单聊只能靠 agent 名寻址）。"""
+    with _sessions_lock:
+        chats = [c for c, v in _sessions.items() if (v or {}).get("session_id")]
+    out = []
+    for chat in chats:
+        sid = (_sessions.get(chat) or {}).get("session_id") or ""
+        out.append((chat, _chat_name(chat), _agent_name(chat), _names.get(sid) or ""))
+    return out
+
+
+def _resolve_relay_target(target: str) -> tuple:
+    """/msg 与 relay_mcp 共用的目标解析。返回 (chat_id, 显示名, 候选 or None)。"""
+    return _match_relay_target(target, _relay_agents())
+
+
+def _parse_msg_arg(arg: str, agents: list) -> tuple:
+    """纯逻辑（可单测）：/msg 的目标与内容切分。显式「:」/「：」分隔优先；
+    否则按词从长到短贪心匹配已知目标名（"Dev Bot 帮我查" 两词一起命中）。
+    返回 (chat_id, 显示名, 内容)；目标未解析返回 (None, None, None)。"""
+    a = (arg or "").strip()
+    if not a:
+        return None, None, None
+    # 冒号显式分隔（中英文都认；群名自身含冒号极罕见）
+    for sep in (":", "："):
+        if sep in a:
+            head, tail = a.split(sep, 1)
+            if head.strip() and tail.strip():
+                chat, disp, _cands = _match_relay_target(head.strip(), agents)
+                if chat is not None:
+                    return chat, disp, tail.strip()
+    # 贪心：最长前缀优先（有 "News" 和 "News Bot" 两群时 "News Bot: x" 不会误切）
+    words = a.split()
+    for i in range(len(words), 0, -1):
+        cand = " ".join(words[:i])
+        chat, disp, _cands = _match_relay_target(cand, agents)
+        if chat is not None:
+            return chat, disp, " ".join(words[i:]).strip()
+    return None, None, None
+
+
+def _msg_usage(chat_id: str) -> None:
+    """/msg 参数错误时的用法 + 可用目标清单（群名一眼可见，不用翻 roster）。"""
+    lines = ["用法：/msg <群名|feishu-xxx|会话名> <内容>（例：/msg Dev Bot 把结论同步一下）",
+             "消息会拉起目标群的分身并送达（必达，不需要对方在线）。可用目标："]
+    for chat, gname, aname, sname in _relay_agents():
+        label = gname or "（单聊）"
+        extra = f"（会话名「{sname}」）" if sname else ""
+        lines.append(f"· {label} · {aname}{extra}")
+    send_text(chat_id, "\n".join(lines))
+
+
+def _relay_deliver(from_chat: str, to_chat: str, disp: str, content: str,
+                   src_desc: str) -> None:
+    """/msg 的投递落地：run_task 注入目标聊天（拉起+必达）→ 回执发起方。
+    目标解析在调用方完成（/msg 的 _parse_msg_arg / relay_mcp 的 _relay_conn）。"""
+    run_task(to_chat, f"[跨会话转投] {src_desc}通过飞书机器人转来以下内容"
+                      "（等同亲自发消息，请直接处理）：\n\n{content}")
+    send_text(from_chat, f"📨 已转投到「{disp}」——对方分身将被拉起并收到消息。")
+
+
+def _relay_server() -> None:
+    """本地 TCP 通道：relay_mcp.py（分身侧转投工具）把跨会话消息转过来。"""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("127.0.0.1", RELAY_PORT))
+    except OSError as e:
+        log(f"[转投通道] 端口 {RELAY_PORT} 绑定失败：{e!r}（跨会话转投不可用，其余功能不受影响）")
+        return
+    srv.listen(8)
+    log(f"[转投通道] 127.0.0.1:{RELAY_PORT} 已监听")
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            break
+        threading.Thread(target=_relay_conn, args=(conn,), daemon=True).start()
+
+
+def _relay_conn(conn) -> None:
+    """一次连接 = 一次跨会话转投：读请求 → 解析目标 → run_task → 回执写回连接。"""
+    try:
+        conn.settimeout(30)
+        line = conn.makefile("rb").readline()
+        payload = json.loads(line) if line.strip() else None
+    except Exception:
+        payload = None
+    result = {"ok": False, "error": "转投请求无效"}
+    try:
+        if payload and payload.get("type") == "relay":
+            src_chat = str(payload.get("from_chat") or "")
+            target = str(payload.get("target") or "")
+            message = str(payload.get("message") or "")
+            if not (target and message):
+                result = {"ok": False, "error": "target/message 不能为空"}
+            else:
+                chat2, disp, cands = _resolve_relay_target(target)
+                if chat2 is None:
+                    err = ("匹配到多个目标，请用完整名：" + " / ".join(cands)) if cands \
+                        else "找不到目标（可用 /roster 查看群名，或问用户目标群名）"
+                    result = {"ok": False, "error": err}
+                else:
+                    # 源标识：群名优先（task_mcp 同口径），退会话标签；内容给目标分身
+                    src = _chat_name(src_chat) or (_chat_label(src_chat).strip("[]") or "另一个飞书会话")
+                    run_task(chat2, f"[跨会话协作] 「{src}」的 Claude 分身通过机器人转来以下内容"
+                                    "（bot 保证送达并已拉起本会话；请直接处理，处理后可用"
+                                    " send_to_chat 工具或请用户转投回复）：\n\n{message}")
+                    result = {"ok": True, "target": disp,
+                              "note": "消息已送达目标聊天（目标分身不在也会被拉起）"}
+    except Exception as e:
+        log(f"[转投处理出错] {e!r}")
+        result = {"ok": False, "error": f"转投处理内部错误：{e!r}"}
+    finally:
+        try:
+            conn.sendall((json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 # ---------------- Claude 执行 ----------------
 def _tool_summary(name: str, tool_input) -> str:
     """把工具调用入参压缩成一行摘要。"""
@@ -2341,8 +2501,13 @@ def _spawn_claude(chat_id: str, session_id):
     # 通用能力，bypassPermissions 的会话同样需要）+ 权限确认（仅非 bypass 模式：
     # bypassPermissions 不产生权限提示）。权限工具与任务工具分属两个 server：
     # perm_mcp 依赖 bot 存活的 socket 通道，task_mcp 直调 API 与 bot 解耦。
+    # 转投工具（relay_mcp.py，12-06 所有模式挂载）：跨会话协作按群名寻址——
+    # SendMessage 要求对方进程此刻在线（睡眠分身不可达，11-29 实测报错），bot 的
+    # run_task 通道才能唤醒睡眠分身；同 perm_mcp 走 socket 连回本进程。
     mcp_servers = {"feishu_task": {
-        "command": sys.executable, "args": [str(BASE_DIR / "task_mcp.py")]}}
+                       "command": sys.executable, "args": [str(BASE_DIR / "task_mcp.py")]},
+                   "feishu_relay": {
+                       "command": sys.executable, "args": [str(BASE_DIR / "relay_mcp.py")]}}
     if mode != "bypassPermissions":
         mcp_servers["feishu"] = {
             "command": sys.executable, "args": [str(BASE_DIR / "perm_mcp.py")]}
@@ -2360,6 +2525,7 @@ def _spawn_claude(chat_id: str, session_id):
 
     # FEISHU_BOT_CHILD=1：让 notify.py 跳过机器人自己的 claude 子进程，避免重复通知
     # FEISHU_CHAT_ID/FEISHU_PERM_PORT：perm_mcp.py 借此路由卡片和连回本进程
+    # FEISHU_RELAY_PORT：relay_mcp.py（跨会话转投工具）连回本进程用的端口
     # FEISHU_CHAT_LABEL：task_mcp.py 任务溯源用（项目·会话标签）
     # FEISHU_CHAT_NAME：task_mcp.py 任务来源优先标识（群聊名，11-24 用户定调
     #   「来源具体到群聊」；拿不到（单聊/查询失败）时 task_mcp 退回会话标签）
@@ -2367,6 +2533,7 @@ def _spawn_claude(chat_id: str, session_id):
     #   Bash(...) 规则才能命中——否则 Windows 非交互 spawn 默认 PowerShell 工具
     child_env = {**os.environ, "FEISHU_BOT_CHILD": "1",
                  "FEISHU_CHAT_ID": chat_id, "FEISHU_PERM_PORT": str(PERM_PORT),
+                 "FEISHU_RELAY_PORT": str(RELAY_PORT),
                  "FEISHU_CHAT_LABEL": _chat_label(chat_id) or "",
                  "FEISHU_CHAT_NAME": _chat_name(chat_id)}
     if GIT_BASH:
@@ -3309,8 +3476,12 @@ def _start_observer(chat_id: str, sid: str) -> None:
 # 窗口换代 ref 会失效——账本与花名册只认 ID，ref 当次消歧用完即弃（11-07 用户痛点：
 # 转录工单里的 "29 [ec831d]" 隔天成死引用，找不到对端是哪一个）。
 def _roster_items(limit: int = 20, flt: str = "") -> tuple:
-    """花名册数据：([条目], 空态文案)。条目 = dict(seq, sid, name, tag, act, proj, pv)，
-    按 session_id 去重取最新登记、转录动静倒序；flt 非空按项目目录名/路径过滤。
+    """花名册数据：([条目], 空态文案)。条目 = dict(seq, sid, name, tag, act, proj, pv,
+    group, agent, online)，按 session_id 去重取最新登记；flt 非空按项目目录名/路径过滤。
+    12-06 群名寻址改造：bot 分身条目带上所属群名（group）、SendMessage 协作名
+    （agent=feishu-xxx）与实时死活（online=🟢在线可直接消息 / ⚪睡眠：/msg 或发
+    消息到该群即拉起）——roster 从"历史登记簿"变"协作寻址表"，在线优先排序；
+    转录已消失的死条目不再占正列（计数折叠，找错的源头之一）。
     空态文案非 None 表示无内容（空册 / 读失败 / 无匹配）。"""
     f = STATE_DIR / "roster.jsonl"
     if not f.exists():
@@ -3328,52 +3499,94 @@ def _roster_items(limit: int = 20, flt: str = "") -> tuple:
                 pass
     except OSError:
         return [], "❌ 花名册读取失败（data/roster.jsonl）。"
-    queue = []
+    # sid → 当前绑定它的聊天（群名/agent 名的来源；未绑定的历史分身留空）
+    sid_chat: dict = {}
+    with _sessions_lock:
+        for chat, info in _sessions.items():
+            sid = (info or {}).get("session_id")
+            if sid:
+                sid_chat[sid] = chat
+    # 实时存活表：sid → (在线?, 忙?)
+    live: dict = {}
+    with _running_lock:
+        for k, slot in _running.items():
+            sid = slot.get("sid") or (k if k != slot.get("chat_id") else "")
+            proc = slot.get("proc")
+            if sid and proc is not None and proc.poll() is None:
+                live[sid] = bool(slot.get("in_turn"))
+    queue, archived = [], 0
     for sid, r in rows.items():
         try:
             mt = Path(r.get("tp") or "?").stat().st_mtime
         except OSError:
             mt = None
         born = float(r.get("ts") or 0)
-        queue.append((mt if mt is not None else born - 1e9, sid, r, mt))
-    queue.sort(key=lambda x: -x[0])
+        if mt is None:
+            archived += 1          # 转录已清理：折叠计数，不进正列（防选到死条目）
+            continue
+        online = 1 if sid in live else 0
+        queue.append((online, mt, sid, r))
+    queue.sort(key=lambda x: (-x[0], -x[1]))
     items, shown = [], 0
-    for _t, sid, r, mt in queue:
+    for _online, mt, sid, r in queue:
         proj = Path(r.get("cwd") or "?").name or "?"
         if flt and flt.lower() not in f"{r.get('cwd') or ''} {proj}".lower():
             continue
         if shown >= limit:
             break
         shown += 1
+        group, agent, online_s = "", "", ""
+        if r.get("bot_child"):
+            chat = sid_chat.get(sid)
+            if chat:
+                group = _chat_name(chat)
+                agent = _agent_name(chat)
+                if sid in live:
+                    online_s = "🟢在线" + ("（忙）" if live[sid] else "")
+                else:
+                    online_s = "⚪睡眠"
         items.append({"seq": shown, "sid": sid,
                       "name": _names.get(sid) or "",
                       "tag": "📱飞书分身" if r.get("bot_child") else "🖥桌面窗口",
-                      "act": f"{_rel_time(mt)}有动静" if mt else "转录缺失（未留档）",
+                      "act": f"{_rel_time(mt)}有动静",
                       "proj": proj,
                       # 最近一条真人消息预览（11-07 用户要：光看 ID 认不出是谁）；
                       # 反引号会拆坏代码样式标记，清洗掉
                       "pv": (_session_preview(Path(r.get("tp") or "?")).replace("`", "'")
-                             if mt else "")})
+                             if mt else ""),
+                      "group": group, "agent": agent, "online": online_s})
     if not items:
         return [], (f"（没有匹配「{flt}」的登记记录）" if flt else
                     "📋 花名册还是空的。SessionStart hook 已在登记，"
-                    "新开 / 重启（含 --resume 复线）的窗口和分身会自动上册。")
-    return items, None
+                    "新开 / 重启（含 --resume 复线）的窗口和分身会自动上册。"), archived
+    return items, None, archived
+
+
+def _roster_title(it: dict) -> str:
+    """条目标题（群名寻址改造 12-06）：bot 分身有群名时以「群名 · agent 名 · 死活」
+    为主标识（协作寻址键，/msg <群名> 直接可用）；无群名的保持 目录+标签 老形态。"""
+    if it.get("group"):
+        head = f"📓{it['name']} · " if it["name"] else ""
+        return f"{head}「{it['group']}」 · `{it['agent']}` · {it['online']}"
+    head = f"📓{it['name']} · " if it["name"] else ""
+    return f"{head}{it['tag']} · {it['act']} · [{it['proj']}]"
 
 
 def _roster_lines(limit: int = 20, flt: str = "") -> list:
     """花名册文本渲染（发卡失败降级用）。"""
-    items, empty = _roster_items(limit, flt)
+    items, empty, archived = _roster_items(limit, flt)
     if empty is not None:
         return [empty]
-    lines = ["📋 Claude 花名册（ID 永不变=身份锚；窗口换代 ref 会变，别拿 ref 认人）"]
+    lines = ["📋 Claude 花名册（在线分身可 SendMessage / 睡眠用 /msg 群名转投唤醒）"]
     for it in items:
-        head = f"📓{it['name']} · " if it["name"] else ""
-        lines.append(f"{it['seq']}. {head}{it['tag']} · {it['act']} · [{it['proj']}]")
+        lines.append(f"{it['seq']}. {_roster_title(it)}")
         lines.append(f"   {it['sid']}")
         if it["pv"]:
             lines.append(f"   「{it['pv']}」")
-    lines += ["", "· 盯动态 /observe <完整ID> · 看快照 /peek <完整ID>",
+    if archived:
+        lines.append(f"（另有 {archived} 条历史登记的转录已清理，已折叠）")
+    lines += ["", "· 联系分身：/msg <群名> <内容>（必达，睡眠分身自动拉起）",
+              "· 在线分身间也可 SendMessage <feishu-名> · 盯动态 /observe <完整ID>",
               "· 死档复活：--resume <完整ID>（ref 换新，身份不变）"]
     return lines
 
@@ -3382,7 +3595,7 @@ def _roster_card(limit: int = 20, flt: str = "") -> dict:
     """花名册卡片（2.0，实证唯一完整渲染路径）：每条一个独立 markdown 组件——
     加粗头行 + 代码样式 ID + 引用块预览，组件间天然分行。11-07 用户反馈：整段
     markdown 拼列表时单换行被折叠成一行，头行/ID/预览全挤一起，丑且认不清。"""
-    items, empty = _roster_items(limit, flt)
+    items, empty, archived = _roster_items(limit, flt)
     card = {"schema": "2.0",
             "header": {"title": {"tag": "plain_text", "content": "📋 Claude 花名册"},
                        "template": "blue"},
@@ -3391,16 +3604,15 @@ def _roster_card(limit: int = 20, flt: str = "") -> dict:
         card["body"]["elements"].append({"tag": "markdown", "content": empty})
         return card
     for it in items:
-        head = f"📓{it['name']} · " if it["name"] else ""
-        md = (f"**{it['seq']}. {head}{it['tag']} · {it['act']} · [{it['proj']}]**\n\n"
-              f"`{it['sid']}`")
+        md = f"**{it['seq']}. {_roster_title(it)}**\n\n`{it['sid']}`"
         if it["pv"]:
             md += f"\n\n> 「{it['pv']}」"
         card["body"]["elements"].append({"tag": "markdown", "content": md})
-    card["body"]["elements"].append(
-        {"tag": "markdown",
-         "content": "*盯动态 /observe <完整ID> · 看快照 /peek <完整ID> · "
-                    "死档复活 --resume <完整ID>（ref 换新，身份不变）*"})
+    tail = ("*联系分身 /msg <群名> <内容>（必达，睡眠分身自动拉起） · "
+            "在线分身间 SendMessage <feishu-名> · 盯动态 /observe <完整ID>*")
+    if archived:
+        tail += f"\n\n*另有 {archived} 条历史登记的转录已清理，已折叠*"
+    card["body"]["elements"].append({"tag": "markdown", "content": tail})
     return card
 
 
@@ -5091,7 +5303,7 @@ COMMANDS = ["/help", "/new", "/exit", "/stop", "/status", "/session", "/sessions
             "/takeover", "/peek", "/observe", "/unobserve", "/unqueue", "/rename",
             "/cwd", "/file", "/mode", "/model", "/mute", "/unmute", "/quiet", "/unquiet",
             "/listen", "/provider", "/handover", "/compact", "/roster", "/qa",
-            "/hud", "/schedule", "/tasks", "/idle", "/skill", "/reboot"]
+            "/hud", "/schedule", "/tasks", "/idle", "/skill", "/reboot", "/msg"]
 
 
 def _expand_cmd(text: str):
@@ -5676,6 +5888,24 @@ def handle_command(chat_id: str, text: str) -> None:
             elif it["preview"]:
                 lines.append(f"   「{it['preview']}」")
         send_text(chat_id, "\n".join(lines))
+    elif cmd == "/msg":
+        # 跨会话转投（12-06）：按群名给目标聊天的分身发消息——run_task 通道保证
+        # 必达（目标分身不在也会被 --resume 拉起），不要求对方在线（与 SendMessage
+        # 的根本差异）。目标切分见 _parse_msg_arg（冒号显式 / 贪心前缀）。
+        a = arg.strip()
+        if not a:
+            _msg_usage(chat_id)
+            return
+        chat2, disp, content = _parse_msg_arg(a, _relay_agents())
+        if chat2 is None:
+            send_text(chat_id, f"❌ 「{a.split()[0]}…」不是可识别的目标（群名/feishu-xxx/会话名）。"
+                               "发 /msg 不带参数可查看可用目标清单。")
+            return
+        if not content:
+            send_text(chat_id, "❌ 缺少内容。用法：/msg <目标> <内容>（例：/msg Dev Bot 把结论同步一下）")
+            return
+        src = _chat_name(chat_id) or (_chat_label(chat_id).strip("[]") or f"聊天 {chat_id[-6:]}")
+        _relay_deliver(chat_id, chat2, disp, content, f"用户在「{src}」")
     elif cmd == "/roster":
         # 卡片优先（结构化整洁），发卡失败降级 markdown 文本、内容不丢
         if _send_card(chat_id, _roster_card(20, arg.strip())) is None:
@@ -6819,6 +7049,8 @@ def main() -> None:
     print(f"   白名单：{len(ALLOWED_USERS)} 人" + ("" if ALLOWED_USERS else "（未配置，首条消息会提示如何配置）"))
     # 权限确认通道：perm_mcp.py（claude 的 MCP 权限回调）连回本进程
     threading.Thread(target=_perm_server, daemon=True).start()
+    # 跨会话转投通道（12-06）：relay_mcp.py 的 send_to_chat 工具经此唤醒目标分身
+    threading.Thread(target=_relay_server, daemon=True).start()
     if psutil:
         threading.Thread(target=_ws_watchdog, daemon=True).start()
     _schedule_load()   # 定时任务（持久化调度表，重启不丢；错过的在补跑窗口内补一次）

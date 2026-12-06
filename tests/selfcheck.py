@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = ["bot.py", "notify.py", "perm_mcp.py", "perm_gate.py", "task_mcp.py"]
+SOURCES = ["bot.py", "notify.py", "perm_mcp.py", "perm_gate.py", "task_mcp.py", "relay_mcp.py"]
 
 failures: list = []
 
@@ -46,7 +46,7 @@ gate_src = sources.get("perm_gate.py", "")
 # .env / 代码与脚本文件（MCP server / restart.ps1）/ 目录定义 / 迁移循环变量
 bad = [ln.strip() for ln in bot_src.splitlines()
        if 'BASE_DIR / "' in ln and not any(
-           k in ln for k in ('".env"', '"perm_mcp.py"', '"task_mcp.py"',
+           k in ln for k in ('".env"', '"perm_mcp.py"', '"task_mcp.py"', '"relay_mcp.py"',
                              '"restart.ps1"', '"data"', '"logs"', 'BASE_DIR / name'))]
 check("bot.py 无根目录状态文件残留", not bad, "; ".join(bad[:3]))
 
@@ -80,7 +80,7 @@ check(".gitignore 覆盖 data/ 与 logs/", "data/" in gi and "logs/" in gi)
 # ---------------- 3. 纯函数行为（ast 提取，exec 到受控命名空间） ----------------
 WANTED_FUNCS = {"_is_table_sep", "_md_tables_need_blank", "_split_chunks",
                 "_api_err_cn", "_trail_render", "_card_text",
-                "_parent_text_from_message"}
+                "_parent_text_from_message", "_match_relay_target", "_parse_msg_arg"}
 WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP"}
 ns = {"os": os, "sys": sys, "time": __import__("time"),
       "json": __import__("json"), "re": __import__("re")}
@@ -189,6 +189,41 @@ if got == WANTED_FUNCS:
     check("todo 卡抽标题+正文", "待办" in got_todo and "买东西" in got_todo, got_todo)
     # 名片占位
     check("名片占位", "名片" in f_pt("share_chat", '{"chat_id":"oc_x"}'))
+
+    # _match_relay_target / _parse_msg_arg：跨会话转投的群名寻址（12-06 功能）
+    f_rt, f_pa = ns["_match_relay_target"], ns["_parse_msg_arg"]
+    # 测试目标表：三个聊天（群名/agent名/会话名各异；模拟两群同前缀的歧义面）
+    AG = [("oc_a1", "Dev Bot", "feishu-aa1111", "调试台"),
+          ("oc_b2", "News Bot", "feishu-bb2222", ""),
+          ("oc_c3", "", "feishu-cc3333", ""),        # 单聊：无群名，仅 agent 名可达
+          ("oc_d4", "News Feed", "feishu-dd4444", "资讯流")]
+    # 精确匹配三优先级
+    check("群名精确", f_rt("Dev Bot", AG)[0] == "oc_a1")
+    check("agent 名精确", f_rt("feishu-bb2222", AG)[0] == "oc_b2")
+    check("会话名精确", f_rt("调试台", AG)[0] == "oc_a1")
+    check("大小写不敏感", f_rt("dev bot", AG)[0] == "oc_a1")
+    # 前缀唯一命中 / 歧义给候选
+    check("前缀唯一命中", f_rt("Dev", AG)[0] == "oc_a1")
+    amb_chat, amb_disp, amb_cands = f_rt("News", AG)
+    check("歧义返回候选", amb_chat is None and sorted(amb_cands) == ["News Bot", "News Feed"],
+          str(amb_cands))
+    check("全 miss 空候选", f_rt("不存在", AG) == (None, None, []))
+    check("空目标不炸", f_rt("", AG) == (None, None, []))
+    # /msg 切分：冒号显式 / 贪心最长前缀 / 歧义不切
+    check("冒号显式切分", f_pa("Dev Bot: 把结论同步一下", AG)
+          == ("oc_a1", "Dev Bot", "把结论同步一下"))
+    check("中文冒号同认", f_pa("Dev Bot：查一下", AG) == ("oc_a1", "Dev Bot", "查一下"))
+    check("贪心命中多词群名", f_pa("Dev Bot 帮我查", AG)
+          == ("oc_a1", "Dev Bot", "帮我查"))
+    check("贪心最长优先（News Bot 全名群）", f_pa("News Bot 日报", AG)
+          == ("oc_b2", "News Bot", "日报"))
+    check("agent 名贪心", f_pa("feishu-cc3333 你好", AG)
+          == ("oc_c3", "feishu-cc3333", "你好"))
+    check("无内容只剩目标", f_pa("Dev Bot", AG) == ("oc_a1", "Dev Bot", ""))
+    check("目标不中返回 None", f_pa("不认识的人 内容", AG) == (None, None, None))
+    check("歧义目标不切分", f_pa("News 看看", AG) == (None, None, None))
+    check("内容含冒号不误切", f_pa("Dev Bot: 查 http://x:8080", AG)
+          == ("oc_a1", "Dev Bot", "查 http://x:8080"))
 
 # ---------------- 汇总 ----------------
 print(f"\n{'=' * 46}\n{'全部通过' if not failures else '失败 ' + str(len(failures)) + ' 项: ' + '; '.join(failures)}")
