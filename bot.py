@@ -108,6 +108,14 @@ FORWARD_TOOLS = os.environ.get("FORWARD_TOOLS", "1").strip().lower() not in ("0"
 CLAUDE_EXTRA_ARGS = os.environ.get("CLAUDE_EXTRA_ARGS", "").strip()
 CLAUDE_PATH = os.environ.get("CLAUDE_PATH") or shutil.which("claude")
 
+# 多后端（12-06）：Claude 后端单例（协议翻译/命令组装移入 backend 包）。
+# 一期只有 claude 登记；/backend 聊天级绑定二期接 DeepSeek 时落地。
+from backend import get_backend
+_BACKEND = get_backend("claude")
+if _BACKEND is not None:
+    _BACKEND.claude_path = CLAUDE_PATH
+    _BACKEND.git_bash = os.environ.get("GIT_BASH_PATH", "")
+
 
 def _detect_git_bash() -> str:
     r"""定位 Git Bash 的 bash.exe（.env 显式指定 > git 安装位置反推 > PATH 兜底）。
@@ -1821,9 +1829,12 @@ def _write_to_session(slot: dict, text: str) -> bool:
     if ann:
         text = _ROLE_HEADER + ann + "\n\n" + text
     try:
-        with slot["wlock"]:
-            proc.stdin.write(_user_msg_line(text))
-            proc.stdin.flush()
+        # 锁语义（12-06 多后端）：注入的串行化移入 backend.write（proc._feishu_wlock
+        # 由这里挂上）——不能外层 with slot['wlock'] 再让 backend.write 内层
+        # acquire 同一把 Lock（非重入锁会死锁，单测实锤）
+        proc._feishu_wlock = slot["wlock"]
+        if not _BACKEND.write(proc, text):
+            return False
         slot["last_event"] = time.time()
         slot["turn_start"] = time.time()
         slot["in_turn"] = True
@@ -2327,16 +2338,12 @@ def run_task(chat_id: str, prompt: str) -> None:
 
 
 def _spawn_claude(chat_id: str, session_id):
-    """起长驻 claude 进程（stream-json 输入/输出；stdin 保持打开持续接收消息）。
+    """起长驻 claude 进程（多后端 12-06：命令行组装移入 backend，本函数只做
+    bot 侧状态组装——聊天级设置/MCP 面/环境变量——然后委托 backend.spawn）。
 
     注意：提示词通过 stdin 传入，避免经 .cmd 垫片时被 cmd.exe 解析特殊字符。
     """
-    cmd = [CLAUDE_PATH, "-p", "--input-format", "stream-json",
-           "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-           "--name", _agent_name(chat_id)]
     mode = _chat_mode(chat_id)
-    if mode and mode != "default":   # CLI 的 --permission-mode 不收 "default"，省略即默认
-        cmd += ["--permission-mode", mode]
     # MCP 面组装（11-24）：任务工具（task_mcp.py，所有模式挂载——长任务过程跟踪是
     # 通用能力，bypassPermissions 的会话同样需要）+ 权限确认（仅非 bypass 模式：
     # bypassPermissions 不产生权限提示）。权限工具与任务工具分属两个 server：
@@ -2346,17 +2353,6 @@ def _spawn_claude(chat_id: str, session_id):
     if mode != "bypassPermissions":
         mcp_servers["feishu"] = {
             "command": sys.executable, "args": [str(BASE_DIR / "perm_mcp.py")]}
-        cmd += ["--permission-prompt-tool", "mcp__feishu__request_permission"]
-    cmd += ["--mcp-config", json.dumps({"mcpServers": mcp_servers},
-                                       separators=(",", ":"))]
-    if CLAUDE_EXTRA_ARGS:
-        cmd += shlex.split(CLAUDE_EXTRA_ARGS)
-    # 聊天级模型（/model 设置）：显式指定优先级最高，压过 settings.json 与 env 别名
-    _m = _chat_models.get(chat_id)
-    if _m:
-        cmd += ["--model", _m]
-    if session_id:
-        cmd += ["--resume", session_id]
 
     # FEISHU_BOT_CHILD=1：让 notify.py 跳过机器人自己的 claude 子进程，避免重复通知
     # FEISHU_CHAT_ID/FEISHU_PERM_PORT：perm_mcp.py 借此路由卡片和连回本进程
@@ -2392,21 +2388,29 @@ def _spawn_claude(chat_id: str, session_id):
     if cp.get("env") and not cp.get("dirty"):
         child_env.update(cp["env"])
         # 跳过 settings 文件（含全局/项目/local 三级），防 env 块遮蔽绑定注入
-        cmd += ["--setting-sources", ""]
-        cmd += ["--autocompact", "auto"]   # settings 的 autoCompactEnabled 补回
+        extra_cli = ["--setting-sources", ""]
+        extra_cli += ["--autocompact", "auto"]   # settings 的 autoCompactEnabled 补回
         try:
             allow = json.loads(CLAUDE_SETTINGS.read_text("utf-8")) \
                 .get("permissions", {}).get("allow", [])
         except Exception:
             allow = []
         if allow:
-            cmd += ["--allowedTools", *allow]   # 免确认白名单补回
-    return subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace",
-        cwd=str(_chat_work_dir(chat_id)), env=child_env,
-    )
+            extra_cli += ["--allowedTools", *allow]   # 免确认白名单补回
+    else:
+        extra_cli = []
+    # 多后端（12-06）：命令行组装与 Popen 委托 backend（协议/参数面在后端）；
+    # bot 侧只提供聊天级状态（model/mode/mcp/环境/工作目录）
+    extra = {"model": _chat_models.get(chat_id),
+             "mode": mode,
+             "agent_name": _agent_name(chat_id),
+             "mcp": {"mcpServers": mcp_servers},
+             "extra_args": CLAUDE_EXTRA_ARGS,
+             "child_env": child_env,
+             "cwd": _chat_work_dir(chat_id),
+             "permission_prompt_tool": "mcp__feishu__request_permission",
+             "setting_sources": extra_cli}
+    return _BACKEND.spawn(chat_id, session_id, extra)
 
 
 
@@ -2428,17 +2432,16 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
     live = None      # 当前流式回复卡片（stream_event 增量驱动，assistant 成块事件收尾）
     try:
         for line in proc.stdout:
-            line = line.strip()
             slot["last_event"] = time.time()   # 任何事件都算活跃（含 thinking_tokens / stream_event）
-            if not line.startswith("{"):
-                continue  # 忽略夹杂的非 JSON 行
-            try:
-                evt = json.loads(line)
-            except json.JSONDecodeError:
+            # 多后端（12-06）：协议翻译移入 backend.parse_event，归一化事件分派。
+            # Claude backend 逐行翻译（对照旧分支逐条搬移，行为零变化）；
+            # 其他后端实现同一接口后 reader 无需改动。
+            e = _BACKEND.parse_event(line)
+            if e is None:
                 continue
-            etype = evt.get("type")
-            if etype == "system" and evt.get("subtype") == "init":
-                sid = evt.get("session_id")
+            etype = e.type
+            if etype == "init":
+                sid = e.data.get("sid")
                 if sid:
                     slot["sid"] = sid
                     # 绑定会话：下一条消息（若进程已回收）自动 --resume 续接
@@ -2450,65 +2453,48 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                             if s is slot and k != sid:
                                 del _running[k]
                         _running.setdefault(sid, slot)
-            elif etype == "system" and evt.get("subtype") == "api_retry":
+            elif etype == "api_retry":
                 # API 报错自动重试（11-14 用户报障：重试期 stdout 没有任何产出型
                 # 事件，状态卡永远「思考中」；mock 实测 10 次指数退避最长能拖
                 # 3 分钟起，真实场景每次失败前还有请求耗时，能拖几十分钟）。
                 # api_retry 行只带错误类别一个字段，次数 bot 自己数；下一个
                 # assistant/stream_event 到达 = 重试成功，帧文案自动恢复。
                 slot["p_retry_n"] = slot.get("p_retry_n", 0) + 1
-                slot["p_retry_err"] = str(evt.get("error") or "")
+                slot["p_retry_err"] = e.data.get("error") or ""
                 if slot["p_retry_n"] == 1 and chat_id not in _quiet:
                     extra = "，可 /provider 切换供应商" if "rate" in slot["p_retry_err"] else ""
                     send_text(chat_id, "⚠️ 上游 API 报错（" + _api_err_cn(slot["p_retry_err"]) +
                              "），Claude 正在自动重试（最多 10 次，可能要等几分钟" + extra + "）…")
-            elif etype == "user":
+            elif etype == "tool_result":
                 # tool_result 事件（11-27）：结算轨迹里对应工具的耗时与成败。
-                # stream-json 的 user 事件 = 工具结果回传（含 is_error），assistant
-                # 的对话轮里不出现——只认 content 里的 tool_result 块。
-                for block in (evt.get("message") or {}).get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "tool_result":
-                        _trail_settle(slot, str(block.get("tool_use_id") or ""),
-                                      not bool(block.get("is_error")))
-            elif etype == "stream_event":
-                if slot.get("p_retry_n"):
-                    slot["p_retry_n"] = 0   # 增量开始流动 = 上次重试已成功
-                # 流式增量（--include-partial-messages）：只关心回复文本，
-                # thinking_delta / 工具入参增量不展示（静默诉求：思考过程不打扰）。
-                # 增量类型顺手维护 p_stage（quiet 状态卡的当前阶段；非 quiet 聊天
-                # 没有状态卡线程消费，写个键零成本）
-                sev = evt.get("event") or {}
-                if sev.get("type") == "content_block_delta":
-                    d = sev.get("delta") or {}
-                    dtype = d.get("type")
-                    if dtype == "thinking_delta":
-                        slot["p_stage"] = "🧠 思考中"
-                    elif dtype == "text_delta" and d.get("text"):
-                        slot["p_stage"] = "✍️ 生成回复"
-                        if slot.pop("q_switch_freeze", None) and live is not None:
-                            # 回合进行中切了 /quiet（/quiet 命令打的标记）：
-                            # 流式卡立即定格收尾（已渲染部分定格，补发成块全文），
-                            # 后续增量不再喂——呈现交给状态卡
-                            if not live.close():
-                                send_markdown(chat_id, slot.get("last_text_block") or "")
-                            live = None
-                        if chat_id not in _quiet:
-                            if live is None:
-                                live = _LiveReply(chat_id)
-                            live.feed(d["text"])
-            elif etype == "assistant":
+                _trail_settle(slot, e.data.get("tid") or "", bool(e.data.get("ok")))
+            elif etype == "thinking":
+                slot["p_stage"] = "🧠 思考中"
+            elif etype == "text_delta":
+                slot["p_stage"] = "✍️ 生成回复"
+                if slot.pop("q_switch_freeze", None) and live is not None:
+                    # 回合进行中切了 /quiet（/quiet 命令打的标记）：
+                    # 流式卡立即定格收尾（已渲染部分定格，补发成块全文），
+                    # 后续增量不再喂——呈现交给状态卡
+                    if not live.close():
+                        send_markdown(chat_id, slot.get("last_text_block") or "")
+                    live = None
+                if chat_id not in _quiet:
+                    if live is None:
+                        live = _LiveReply(chat_id)
+                    live.feed(e.data.get("text") or "")
+            elif etype == "assistant_blocks":
                 if slot.get("p_retry_n"):
                     slot["p_retry_n"] = 0   # 成块响应到达 = 上次重试已成功
                 # HUD 上下文数据源（11-23）：每个 assistant 事件带本次 API 调用的
                 # usage，回合内最后一个 = 回合末真实上下文。result.usage 是整回合
                 # 累计值不可用（见 _hud_metrics_from_result 注释）。
-                mu = (evt.get("message") or {}).get("usage")
+                mu = e.data.get("usage")
                 if isinstance(mu, dict) and mu.get("input_tokens") is not None:
                     slot["last_usage"] = mu
-                for block in (evt.get("message") or {}).get("content") or []:
-                    btype = block.get("type")
-                    if btype == "text" and (block.get("text") or "").strip():
-                        final = block["text"].strip()
+                for sub in e.data.get("events") or []:
+                    if sub.type == "text_block":
+                        final = sub.data["text"]
                         slot["last_text_block"] = final   # _finish_turn 的兜底（见其注释）
                         if final == _NO_CHANGE:
                             # 监控静默协议（见 _schedule_tick）：无变化回合零痕迹——
@@ -2539,17 +2525,17 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                             # quiet 且未走流式：先暂挂为"可能的阶段性总结"——
                             # 长度够且后面还有工具动作才发聊天区（见 _quiet_milestone*）
                             _quiet_milestone(chat_id, final, slot)
-                    elif btype == "tool_use":
+                    elif sub.type == "tool_use":
                         # quiet 状态卡阶段+计数（所有模式都维护，只有 quiet 有线程消费）
                         slot["p_tool_n"] = slot.get("p_tool_n", 0) + 1
-                        summary = _tool_summary(block.get("name", "?"),
-                                                block.get("input"))
+                        summary = _tool_summary(sub.data.get("name", "?"),
+                                                sub.data.get("input"))
                         slot["p_stage"] = "🔧 " + summary[:50]
                         # 工具活动轨迹（11-25 用户定调：quiet 想看到 agent 在干活但
                         # 不被零散过程刷屏）——状态卡里滚动展示最近 N 步，聊天区零打扰
                         # 11-27 起带时刻；tool_use_id 登记，tool_result 到达结算耗时
                         _trail_push(slot, f"🔧 {summary}",
-                                    tool_use_id=str(block.get("id") or ""))
+                                    tool_use_id=str(sub.data.get("tid") or ""))
                         # 阶段性总结放行判定（12-01）：工具调用到达 = 刚才那段文本
                         # 后面还有工作 = 它是阶段性总结而非回合末回复 → 发聊天区。
                         # 丢线程（12-01 排障）：send_markdown 含 0.5~1.5s 网络往返，
@@ -2561,8 +2547,8 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                             if live is not None:   # 文本后紧跟工具调用：先定格卡片再发 🔧
                                 live.close()
                                 live = None
-                            send_text(chat_id, "🔧 " + _tool_summary(block.get("name", "?"),
-                                                                    block.get("input")))
+                            send_text(chat_id, "🔧 " + _tool_summary(sub.data.get("name", "?"),
+                                                                    sub.data.get("input")))
             elif etype == "result":
                 if live is not None:   # 异常路径兜底：定格尚未收尾的卡片
                     live.close()
@@ -2571,7 +2557,7 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                 # _finish_turn 负责发（去重），这里只清暂挂防泄漏到下回合
                 slot.pop("p_milestone_pending", None)
                 slot["in_turn"] = False
-                _finish_turn(chat_id, evt, last_sent, slot)
+                _finish_turn(chat_id, e.data.get("meta") or {}, last_sent, slot)
                 last_sent = ""
     except Exception as e:
         log(f"[会话读泵异常] {e!r}")
