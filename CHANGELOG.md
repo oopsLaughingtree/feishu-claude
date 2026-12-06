@@ -5,6 +5,14 @@
 
 ---
 
+## 2026-12-06
+
+### 跨会话协作按群名寻址：/msg 转投 + relay_mcp + roster 群名化
+- **背景定谳**（roster 144 sid / 转录实测）：SendMessage 是"当前进程"注册表寻址——目标分身闲置回收（1 小时常态）就报 `No agent named … is reachable`，分身拿 roster 里的 sid 当收件人更是维度错配（sid 是档案号不是运行时地址）；工作目录曾是实际主寻址键但 1:45 撞车（feishu-claude 下 45 个会话），/rename 会话名零使用、摘要覆盖 8%。唯一既有语义又每群唯一的键是**群名**（用户已自发按群组织协作，18 个命名群）——定调群名为寻址主键。
+- **用法**：`/msg <群名|feishu-xxx|会话名> <内容>` 给目标群的分身发消息——**必达**（目标分身不在也会被 --resume 拉起后收到），冒号显式分隔或按词贪心切分目标（`/msg Dev Bot 把结论同步一下` 直接可用）；不带参数列出全部可用目标。分身侧同款能力为 `send_to_chat` MCP 工具（relay_mcp.py，所有权限模式挂载），工具描述里明确"优先用它而非 SendMessage"。
+- **机制**：relay_mcp 照 perm_mcp 模式 TCP 连回 bot（FEISHU_RELAY_PORT=37922）；bot 侧 `_relay_server/_relay_conn` 解析目标（`_match_relay_target`：agent 名 > 群名 > 会话名精确，前缀唯一命中，歧义给候选）→ `run_task` 注入目标聊天（拉起+必达）。/roster 同步群名化：bot 分身条目带「群名 · feishu-名 · 🟢在线（忙）/⚪睡眠」，在线优先排序，转录已清理的死条目折叠计数（不再占正列）。
+- **边界**：在线分身间 SendMessage 仍是更即时的路径（工具描述已写清分工）；relay 通道端口绑定失败只降级转投功能不影响其他。
+
 ## 2026-11-27
 
 ### 会话级供应商绑定 /provider local（5fa0b5a）
