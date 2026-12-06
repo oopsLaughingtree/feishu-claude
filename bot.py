@@ -1824,6 +1824,7 @@ def _write_to_session(slot: dict, text: str) -> bool:
     """
     proc = slot.get("proc")
     if proc is None or proc.poll() is not None:
+        log(f"[写入诊断] proc 不可用 poll={proc.poll() if proc else None} chat={slot.get('chat_id', '')[-6:]}")
         return False
     ann = _chat_announcement_text(slot.get("chat_id") or "")
     if ann:
