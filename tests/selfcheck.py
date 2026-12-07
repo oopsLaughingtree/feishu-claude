@@ -80,18 +80,21 @@ check(".gitignore 覆盖 data/ 与 logs/", "data/" in gi and "logs/" in gi)
 # ---------------- 3. 纯函数行为（ast 提取，exec 到受控命名空间） ----------------
 WANTED_FUNCS = {"_is_table_sep", "_md_tables_need_blank", "_split_chunks",
                 "_api_err_cn", "_trail_render", "_card_text",
-                "_parent_text_from_message", "_match_relay_target", "_parse_msg_arg"}
-WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP"}
+                "_parent_text_from_message", "_match_relay_target", "_parse_msg_arg",
+                "_vol_base", "_vol_title", "_clip_progress", "_recovery_rows_to_resume"}
+WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP",
+                  "PROGRESS_MAX", "DESC_SOFT_LIMIT"}
 ns = {"os": os, "sys": sys, "time": __import__("time"),
       "json": __import__("json"), "re": __import__("re")}
 got = set()
-for node in tree.body:
-    if isinstance(node, ast.FunctionDef) and node.name in WANTED_FUNCS:
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
-        got.add(node.name)
-    elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in WANTED_ASSIGNS for t in node.targets):
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
+for _fname, _src in sources.items():
+    for node in ast.parse(_src).body:
+        if isinstance(node, ast.FunctionDef) and node.name in WANTED_FUNCS:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
+            got.add(node.name)
+        elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in WANTED_ASSIGNS for t in node.targets):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
 check(f"纯函数提取成功（{sorted(got)}）", got == WANTED_FUNCS)
 
 if got == WANTED_FUNCS:
@@ -224,6 +227,34 @@ if got == WANTED_FUNCS:
     check("歧义目标不切分", f_pa("News 看看", AG) == (None, None, None))
     check("内容含冒号不误切", f_pa("Dev Bot: 查 http://x:8080", AG)
           == ("oc_a1", "Dev Bot", "查 http://x:8080"))
+
+    # _clip_progress / _vol_base / _vol_title：任务进展防超限（12-07 定调：分卷续接不清退）
+    f_cp, f_vt, f_vb = ns["_clip_progress"], ns["_vol_title"], ns["_vol_base"]
+    check("短进展原样", f_cp("完成基线测量，吞吐提升 12%") == "完成基线测量，吞吐提升 12%")
+    long_p = f_cp("字" * 500)
+    check("长进展截断到 200+标注", len(long_p) < 250 and long_p.startswith("字" * 200)
+          and "已截断" in long_p)
+    check("软上限配置在硬限内", ns["DESC_SOFT_LIMIT"] == 2400)
+    check("第 1 卷不带后缀", f_vt("调优任务", 1) == "调优任务")
+    check("续卷带后缀", f_vt("调优任务", 2) == "调优任务（续 2）" and f_vt("调优任务", 10) == "调优任务（续 10）")
+    check("base 解析：无后缀", f_vb("调优任务") == ("调优任务", 1))
+    check("base 解析：续卷剥出", f_vb("调优任务（续 3）") == ("调优任务", 3))
+    check("base 解析：非卷后缀不动", f_vb("调优任务（重要）") == ("调优任务（重要）", 1))
+    check("base 解析：只有后缀不算", f_vb("（续 3）") == ("（续 3）", 1))
+
+    # _recovery_rows_to_resume：重启恢复只拉正在跑回合的（12-07 用户报障修复）
+    f_rr = ns["_recovery_rows_to_resume"]
+    demo = [{"chat_id": "oc_a", "sid": "s1", "in_turn": True},
+            {"chat_id": "oc_b", "sid": "s2", "in_turn": False},
+            {"chat_id": "oc_c", "sid": "s3", "in_turn": False},
+            {"chat_id": "oc_d", "sid": "s4"},          # 旧快照无字段 → 按空闲跳过
+            {"chat_id": "", "sid": "s5", "in_turn": True},   # 残行不算
+            "垃圾行"]
+    resume, skipped = f_rr(demo)
+    check("只恢复 in_turn 的", [r["chat_id"] for r in resume] == ["oc_a"])
+    check("空闲计数=3（含无字段旧行）", skipped == 3)
+    check("空清单安全", f_rr([]) == ([], 0))
+    check("全空闲全跳", f_rr([{"chat_id": "c", "sid": "s", "in_turn": False}]) == ([], 1))
 
 # ---------------- 汇总 ----------------
 print(f"\n{'=' * 46}\n{'全部通过' if not failures else '失败 ' + str(len(failures)) + ' 项: ' + '; '.join(failures)}")

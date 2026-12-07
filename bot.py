@@ -179,9 +179,10 @@ HELP_TEXT = """📖 命令列表
 /qa [序号|关键字] — 问答档案：当前绑定会话的提问历史（列表/过滤，/qa <序号> 重读完整回答）
 /hud [on|off] — 会话监控 HUD：置顶区常驻卡显示 Context/缓存/首响/吞吐（带基线），劣化变黄红给建议
 /schedule daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天会话（探索日报等）；every Nm <指令> = 间隔监控（无变化静默不汇报）；list/off/on/del 管理
-/tasks — 本聊天的 agent 任务跟踪列表（agent 长任务自动建；总览在飞书任务中心「Claude 任务」清单）
+/tasks — 本聊天的任务清单（agent 长任务自动建；总览在飞书任务中心「Claude 任务」清单）
+/task <create|update|done|list> — 任务命令族（裸发 /task 看用法；create 建卡、update 补进展、done 收尾）
 /idle [分钟] — 本聊天闲置回收时长（查看/设置；不活跃多久后杀进程，上下文不丢自动续接；reset 恢复全局默认）
-/skill [名称] [要求] — 分身 skill 清单查看 / 显式调用（/skill dataviz 画个柱状图）
+/skill [名称] [要求] — 分身 skill 清单查看 / 显式调用（/skill dataviz 画个柱状图；工作中发送即注入，与普通消息同）
 /reboot [yes] — 重启机器人主进程（AI 失效时的自救命令；不带参数只显示确认提示，/reboot yes 执行）
 /provider [序号|名称] — 查看/切换全局 Claude 供应商；local 子命令绑定本聊天（/provider local <序号|名称>，reset 解绑）
 /unqueue — 取消排队接管
@@ -230,8 +231,9 @@ HELP_MD = """**🧩 会话管理**
 - **/qa** [序号|关键字] — 问答档案：当前绑定会话的提问历史，每回合自动记录（Stop hook）；/qa 看列表、/qa <关键字> 过滤、/qa <序号> 从转录重读完整回答
 - **/hud** [on|off] — 会话监控 HUD：置顶区常驻卡片显示 Context 占用/缓存命中/首响/吞吐（带本会话基线），劣化自动变黄红并给建议（/compact 等），回合结束自动刷新
 - **/schedule** daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天绑定的会话（探索日报）；**every 30m <指令>** — 间隔监控：每 N 分钟检查一次，无变化只回 [NO-CHANGE] 静默不汇报，变了才详细汇报（建议配 /quiet）；/schedule list 查看，off|on 暂停恢复，del 删除
-- **/tasks** — 本聊天的 agent 任务跟踪列表（agent 执行长任务时自动建飞书任务并更新进展；全局总览在飞书任务中心「Claude 任务」清单）
-- **/skill** [名称] [要求] — 分身 skill 清单查看 / 显式调用（如 /skill dataviz 画个柱状图；清单=内置+用户级+项目级，/skill 无参查看）
+- **/tasks** — 本聊天的任务清单（agent 执行长任务时自动建飞书任务并更新进展；全局总览在飞书任务中心「Claude 任务」清单）
+- **/task** <create|update|done|list> — 任务命令族（**裸发 /task 看完整用法**；`/task create 调优批次3` 建卡，分身后续汇报自动接上）
+- **/skill** [名称] [要求] — 分身 skill 清单查看 / 显式调用（如 /skill dataviz 画个柱状图；清单=内置+用户级+项目级，/skill 无参查看；**工作中发送即注入**——与普通消息同路，工具间隙被读取）
 - **/reboot** [yes] — 重启机器人主进程（AI 失效时的自救命令——命令解析在 bot 进程不经 AI；需 /reboot yes 二次确认，约 10~20 秒恢复）
 - **/provider** [序号|名称] — 查看/切换全局 Claude 供应商（cc-switch 库；切换即换 key，新起进程生效）；**local 子命令**绑定本聊天：/provider local <序号|名称> 只影响本聊天分身（env 注入子进程，全局不动），/provider local 查看，reset 解绑回全局
 - **/listen** — 群聊免 @ 模式：本群所有消息直接发给机器人（适合只有你+机器人的群）
@@ -4177,7 +4179,46 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
                            f"「{prompt[:60]}{'…' if len(prompt) > 60 else ''}」\n"
                            "· 注入本聊天绑定的会话（到点自动 --resume 拉起，跑完自动回收）\n"
                            "· /schedule list 查看 · /schedule off " + str(sid) + " 暂停 · /schedule del " + str(sid) + " 删除")
-    elif sub in ("list", ""):
+    elif sub == "":
+        # 裸 /schedule（12-07 用户需求：命令形态帮助直接可见，不用翻文档）——
+        # 帮助 + 本聊天的任务列表一并回显；纯列表仍走 /schedule list
+        help_lines = [
+            "⏰ /schedule 用法",
+            "",
+            "注册：",
+            "· /schedule daily 08:30 <指令> —— 每天到点注入",
+            "· /schedule every 30m <指令> —— 间隔监控（无变化只回 [NO-CHANGE] 静默）",
+            "",
+            "编辑（不换序号，运行状态保留，当天不重复触发）：",
+            "· /schedule edit <序号> prompt <新内容> —— 只改内容（整体替换，非追加）",
+            "· /schedule edit <序号> daily 08:30 [新内容] —— 换时间（省略新内容=只改时间）",
+            "· /schedule edit <序号> every 30m [新内容] —— 换间隔（重新起拍）",
+            "",
+            "管理：",
+            "· /schedule list —— 列表",
+            "· /schedule off|on <序号> —— 暂停/恢复　· /schedule del <序号> —— 删除",
+        ]
+        with _SCHEDULE_LOCK:
+            rows = list(_schedules)
+        mine = [r for r in rows if r["chat_id"] == chat_id]
+        if mine:
+            help_lines += ["", "本聊天的任务："]
+            for r in mine:
+                mark = "✅" if r.get("enabled", True) else "⏸"
+                if r.get("kind") == "every":
+                    iv = r.get("interval_min") or 0
+                    period = f"{iv} 分钟" if iv < 60 else f"{iv // 60} 小时"
+                    help_lines.append(f"{mark} #{r['id']} 每 {period}「{r['prompt'][:36]}…」"
+                                      if len(r["prompt"]) > 36 else
+                                      f"{mark} #{r['id']} 每 {period}「{r['prompt']}」")
+                else:
+                    help_lines.append(f"{mark} #{r['id']} 每天 {r['hhmm']}「{r['prompt'][:36]}…」"
+                                      if len(r["prompt"]) > 36 else
+                                      f"{mark} #{r['id']} 每天 {r['hhmm']}「{r['prompt']}」")
+        else:
+            help_lines += ["", "本聊天还没有定时任务。"]
+        send_text(chat_id, "\n".join(help_lines))
+    elif sub == "list":
         with _SCHEDULE_LOCK:
             rows = list(_schedules)
         if not rows:
@@ -4334,9 +4375,12 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
         else:
             send_text(chat_id, f"❌ 没有找到 #{tid}（/schedule list 查看序号）。")
     else:
-        send_text(chat_id, "用法：/schedule daily 08:30 <探索指令>  注册\n"
+        send_text(chat_id, f"用法：/schedule daily 08:30 <探索指令>  注册\n"
+                           "　　　/schedule every 30m <监控指令>  注册（变了才汇报）\n"
+                           "　　　/schedule edit <序号> daily 08:30|every 30m|prompt <新内容>  编辑\n"
                            "　　　/schedule list  列表　/schedule off|on <序号>  暂停/恢复\n"
-                           "　　　/schedule del <序号>  删除")
+                           "　　　/schedule del <序号>  删除\n"
+                           "（裸发 /schedule 查看完整用法）")
 
 
 # ---------------- 飞书文件接收（11-12 用户批准：发文件→bot 下载→Claude 读取分析） ----------------
@@ -5015,32 +5059,21 @@ def _skill_cmd(chat_id: str, arg: str) -> None:
         return
     name = matched["name"]
     ask = f"用 Skill 工具调用 {name} skill" + (f"，要求：{req}" if req else "")
-    payload = json.dumps({"type": "user", "message": {"role": "user",
-                          "content": [{"type": "text", "text": ask}]}},
-                         ensure_ascii=False) + "\n"
     with _running_lock:
         slot = _running.get(sid) or _running.get(chat_id)
         proc = (slot or {}).get("proc")
         if not slot or proc is None or proc.poll() is not None:
-            threading.Thread(target=_spawn_and_skill, args=(chat_id, sid, payload, name),
+            threading.Thread(target=_spawn_and_skill, args=(chat_id, sid, ask, name),
                              daemon=True).start()
             send_text(chat_id, f"🧩 分身进程不在运行——正在 --resume 冷启动并调用 skill「{name}」…")
             return
-        if slot.get("in_turn"):
-            send_text(chat_id, "⏳ 分身正在跑回合，这轮结束后再 /skill（或直接发消息排队）。")
-            return
-        try:
-            with slot["wlock"]:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            slot["last_event"] = time.time()
-            slot["turn_start"] = time.time()
-            slot["in_turn"] = True
-            slot["last_text_block"] = ""
-            slot["last_usage"] = None
-        except (BrokenPipeError, OSError, ValueError):
-            send_text(chat_id, "❌ 写入分身失败（管道可能已断）；稍后重试或直接发消息让分身重建。")
-            return
+    # 分身在跑（含工作中）：与普通文本同路注入——stdin 写入，工具间隙被读取
+    # （12-07 修复：原 in_turn 直接拒绝没有技术依据——payload 就是普通 user 消息，
+    # /compact 的拒绝是因为它是 CLI 会解释执行的 slash 命令，/skill 不是）。
+    # 复用 _write_to_session 拿齐全部写入语义（群公告注入/状态维护），消除手工副本。
+    if not _write_to_session(slot, ask):
+        send_text(chat_id, "❌ 写入分身失败（管道可能已断）；稍后重试或直接发消息让分身重建。")
+        return
     if chat_id in _quiet:
         _start_progress(chat_id, slot)
     else:
@@ -5048,7 +5081,7 @@ def _skill_cmd(chat_id: str, arg: str) -> None:
                            + "，执行中——结果按正常回合转发。")
 
 
-def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
+def _spawn_and_skill(chat_id: str, sid: str, ask: str, name: str) -> None:
     """/skill 冷启动路径：进程不在时 --resume 拉起再注入 Skill 调用（照 _spawn_and_compact）。"""
     with _running_lock:
         key = _task_key(chat_id)
@@ -5068,13 +5101,7 @@ def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
             return
         slot["proc"] = proc
         _running[key] = slot
-        try:
-            with slot["wlock"]:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            slot["in_turn"] = True
-        except (BrokenPipeError, OSError, ValueError):
-            pass
+    _write_to_session(slot, ask)
     if chat_id in _quiet:
         _start_progress(chat_id, slot)
     else:
@@ -5120,6 +5147,20 @@ def _save_recovery_slots() -> None:
         log(f"[重启恢复] 落盘失败（本次重启后需用户发消息触发续接）：{e!r}")
 
 
+def _recovery_rows_to_resume(rows: list) -> tuple:
+    """纯逻辑（可单测）：恢复清单 → (待拉起行, 跳过的空闲数)。
+    只恢复 in_turn=True 的——快照时正在跑回合的会话才有"被中断的工作"；
+    in_turn=False ⇔ 上个回合已闭合（result 已交付）⇔ 没有未完成的当轮工作，
+    拉起它们只会烧一次自查回合、打扰群聊（12-07 用户报障："很多不在工作中的
+    会话也被唤醒了"）。崩溃快照的 10s 窗口边界语义不变（注释见调用方）。"""
+    resume = [r for r in rows
+              if isinstance(r, dict) and r.get("chat_id") and r.get("sid")
+              and r.get("in_turn")]
+    skipped = len([r for r in rows if isinstance(r, dict)
+                   and r.get("chat_id") and r.get("sid") and not r.get("in_turn")])
+    return resume, skipped
+
+
 def _recover_interrupted_sessions() -> None:
     """新进程启动时读恢复清单，逐个 --resume 拉起中断会话（12-01 用户需求）。
 
@@ -5142,39 +5183,36 @@ def _recover_interrupted_sessions() -> None:
         pass
     if not isinstance(rows, list) or not rows:
         return
+    # 只拉起快照时正在跑回合的（in_turn=True）；空闲驻留的跳过——它们没有
+    # 未完成的当轮工作，唤醒只是打扰（12-07 用户报障）。10s 崩溃快照的边界
+    # 语义不变：快照 True 实际已收尾 → 多恢复一次自查（无害）；快照 False 后
+    # 10s 内新回合开始且进程死 → 漏恢复（旧版同样漏 10s 内新起会话，非新增风险）
+    rows, n_idle = _recovery_rows_to_resume(rows)
+    if n_idle:
+        log(f"[重启恢复] 跳过 {n_idle} 个空闲驻留分身（回合已闭合，无中断工作）")
+    if not rows:
+        if n_idle:
+            log("[重启恢复] 无正在运行的会话需要恢复")
+        return
     log(f"[重启恢复] 发现 {len(rows)} 个中断会话，逐个拉起（间隔 1.5s）")
-    n_idle = 0   # 落盘快照里就非 in_turn 的（周期兜底场景：会话刚收尾进程还在驻留）
     for row in rows:
         chat = row.get("chat_id")
         sid = row.get("sid")
-        if not chat or not sid:
-            continue
         # 绑定仍在才恢复（/new /exit 之类让位动作发生在落盘前的场景已被排除；
         # 双重防御：绑定没了说明会话已被主动终结，跳过）
         if not _lookup_session(chat):
             log(f"[重启恢复] chat={chat[-6:]} 绑定已不在（跳过）")
             continue
-        # 周期兜底快照的固有模糊：快照≤10s 旧，快照里非 in_turn 的会话大概率
-        # 已自然收尾（进程驻留着，回合跑完了）——恢复它们会让模型多跑一次
-        # "断点检查"回合。半开判死多发于静默期，静默期驻留进程通常是闲置的；
-        # 按快照原样恢复仍是最稳语义（宁可多查一次不断任务），仅对非 in_turn
-        # 的恢复提示措辞轻一点（不吓人）
         log(f"[重启恢复] chat={chat[-6:]} 会话 {sid[:8]}… 拉起")
         threading.Thread(target=run_task, daemon=True,
                          args=(chat, _RECOVERY_PROMPT)).start()
-        if row.get("in_turn"):
-            time.sleep(1.5)
-            try:
-                send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
-                                "已自动续接上下文并让 Claude 从断点继续——"
-                                "进度会随后续消息转发，无需重新交代任务。")
-            except Exception:
-                pass
-        else:
-            n_idle += 1
-    if n_idle:
-        log(f"[重启恢复] 其中 {n_idle} 个快照时非运行态（大概率已自然收尾，"
-            "仍拉起让模型自查断点）")
+        time.sleep(1.5)
+        try:
+            send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
+                            "已自动续接上下文并让 Claude 从断点继续——"
+                            "进度会随后续消息转发，无需重新交代任务。")
+        except Exception:
+            pass
 
 
 def _recovery_loop() -> None:
@@ -5198,11 +5236,23 @@ def _recovery_loop() -> None:
 # 约束与稀释同机制（注意力问题），靠不住；结构化兜底=bot 看门狗检测"有进行中
 # 任务 + 超时未更新 + 分身仍在跑"三条件，往分身 stdin 注入轻提醒（工具间隙
 # 注入机制现成）。提醒是"拍肩膀"不是门禁——模型不配合也不阻塞任务。
-TASK_UPDATE_REMIND_MIN = 30    # 进行中任务的无更新阈值（分钟）
+TASK_UPDATE_REMIND_MIN = 20    # 进行中任务的无更新阈值（分钟）——12-07 从 30 收紧：10-20 分钟是 update_task 的建议节奏，超 20 分钟未动静就该补一条
 _TASK_REMIND_GAP = 15 * 60     # 两次提醒的最小间隔（秒）：避免每轮 tick 都催
+# 无任务兜底（12-07 用户审视发现的盲区）：汇报纪律（截断/分卷/催更）全部挂在
+# "agent 用 create_task 建过任务"上——agent 接长任务但没建跟踪时整套静默失效。
+# 兜底：单回合连续跑超此时长且登记表零进行中任务 → 注入一次建任务建议
+# （每分身生命周期只提一次，不唠叨；建了之后走常规催更链）。
+_TASK_NAG_AFTER = 40 * 60      # 秒
 _TASK_REMIND_TEXT = ("[任务跟踪提醒] 你有进行中的飞书任务（{summary}）已 {mins:.0f} 分钟"
-                     "未更新进展。现在用 update_task 补一条当前状态（一句话即可），"
-                     "然后继续工作。此提醒由外部系统自动触发，不用回复用户。]")
+                     "未更新进展。**有实质进展就现在用 update_task 补一条**（一两句话、"
+                     "≤200 字）；**如果确实没有新进展（长工具仍在跑等），忽略本提醒**——"
+                     "不要为凑节奏报空进展，等有实质进展再更新。此提醒由外部系统自动"
+                     "触发，不用回复用户。]")
+_TASK_NAG_TEXT = ("[任务跟踪建议] 本回合已连续运行 {mins:.0f} 分钟且没有任何任务跟踪。"
+                  "如果这是一个多阶段的长任务，建议现在用 create_task 建一条飞书任务、"
+                  "之后按节奏 update_task 汇报进展（用户在飞书任务中心可随时查看）；"
+                  "如果任务马上收尾或很简单，忽略本提示即可。此提醒由外部系统自动"
+                  "触发，不用回复用户。]")
 
 
 def _agent_task_rows(chat_id: str) -> list:
@@ -5236,6 +5286,25 @@ def _task_remind_loop() -> None:
                 open_tasks = [r for r in rows
                               if (r.get("status") or "todo") != "done"]
                 if not open_tasks:
+                    # 无任务兜底（12-07）：长回合+零任务跟踪 → 建议建任务（一次性）
+                    if not slot.get("p_task_nagged") \
+                            and now - slot.get("turn_start", now) > _TASK_NAG_AFTER:
+                        payload = json.dumps({"type": "user", "message": {"role": "user",
+                                             "content": [{"type": "text",
+                                                          "text": _TASK_NAG_TEXT.format(
+                                                              mins=(now - slot.get("turn_start", now)) / 60)}]}},
+                                            ensure_ascii=False) + "\n"
+                        proc = slot["proc"]
+                        try:
+                            with slot["wlock"]:
+                                proc.stdin.write(payload)
+                                proc.stdin.flush()
+                            slot["p_task_nagged"] = True
+                            slot["last_event"] = time.time()
+                            log(f"[任务建议] chat={chat_id[-6:]} 回合已跑 "
+                                f"{(now - slot.get('turn_start', now)) / 60:.0f} 分钟且零任务跟踪，已注入建任务建议（一次性）")
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
                     continue
                 reg = STATE_DIR / "agent_tasks" / f"{chat_id}.json"
                 last_touch = reg.stat().st_mtime if reg.exists() else 0
@@ -5265,6 +5334,86 @@ def _task_remind_loop() -> None:
                 log(f"[任务提醒] chat={chat_id[-6:]} 检查异常（下轮重试）：{e!r}")
 
 
+def _tasks_list_cmd(chat_id: str) -> None:
+    """本聊天的任务清单渲染（/tasks 与 /task list 共用；11-24 原逻辑提取，
+    读盘走 _agent_task_rows 的容错封装）。"""
+    rows = _agent_task_rows(chat_id)
+    if not rows:
+        send_text(chat_id, "本聊天还没有任务跟踪。agent 执行长任务时会自动 create_task；"
+                           "你也可以直接 /task create <标题> 建一条（分身后续汇报自动接上）。")
+        return
+    lines = []
+    for r in reversed(rows):
+        mark = "✅" if r.get("status") == "done" else "🟢"
+        ts = datetime.fromtimestamp(r.get("created") or 0).strftime("%m-%d %H:%M")
+        lines.append(f"{mark} {r.get('summary') or '?'}｜{ts}")
+        if r.get("url"):
+            lines.append(f"   {r['url']}")
+    send_text(chat_id, f"📋 本聊天的任务（共 {len(rows)} 个）\n\n"
+                      + "\n".join(lines)
+                      + "\n\n总览入口：飞书任务中心「Claude 任务」清单")
+
+
+def _task_cmd(chat_id: str, arg: str) -> None:
+    """/task 命令族（12-07 用户需求：任务系统统一用户侧入口 + 自解释帮助）。
+
+    bot 直接复用 task_mcp 的工具实现（API+登记表+分卷，同一套数据/语义）——
+    用户建的卡走登记表，分身后续 update_task/complete_task 自动接上（按
+    「最近未完成任务」定位）；进展纪律（截断/分卷/催更）对用户手动操作同样
+    生效。清单视图 /tasks 保持不动（/task list 同路）。
+    """
+    import task_mcp
+    a = arg.strip()
+    parts = a.split(None, 1)
+    sub = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if not sub:
+        send_text(chat_id, "\n".join([
+            "📋 /task 用法",
+            "",
+            "· /task create <标题> —— 建任务（bot 直接建：挂「Claude 任务」清单、"
+            "指派你、带群名标签；分身后续汇报进展自动接上这条）",
+            "· /task update <进展> —— 手动追加一条进展到最近未完成任务（一两句话；"
+            "分身自己在跑时建议让它用 update_task 汇报，这里是你手动补充的口子）",
+            "· /task done [结论] —— 手动完成最近未完成任务（可带一句结论）",
+            "· /task list —— 本聊天的任务清单（同 /tasks）",
+            "",
+            "分身侧同款工具为 create_task / update_task / complete_task（它汇报"
+            "进展用那套，数据与本命令族同源）。查看总览：飞书任务中心"
+            "「Claude 任务」清单。",
+        ]))
+        return
+    if sub == "create":
+        if not rest:
+            send_text(chat_id, "用法：/task create <标题>（例：/task create 调优实验批次 3）")
+            return
+        out = task_mcp.tool_create_task(
+            {"summary": rest, "description": "（用户通过 /task create 建立）"},
+            chat_id=chat_id)
+        if "error" in out:
+            send_text(chat_id, f"❌ 建任务失败：{out['error']}")
+        return
+    if sub == "update":
+        if not rest:
+            send_text(chat_id, "用法：/task update <进展一两句话>")
+            return
+        out = task_mcp.tool_update_task({"progress": rest}, chat_id=chat_id)
+        if "error" in out:
+            send_text(chat_id, f"❌ 更新失败：{out['error']}")
+        else:
+            send_text(chat_id, "✍️ 已记录进展（最近未完成任务的时间线）")
+        return
+    if sub == "done":
+        out = task_mcp.tool_complete_task({"result": rest}, chat_id=chat_id)
+        if "error" in out:
+            send_text(chat_id, f"❌ 完成失败：{out['error']}")
+        return
+    if sub in ("list", "ls"):
+        _tasks_list_cmd(chat_id)
+        return
+    send_text(chat_id, f"❓ 未知子命令「{sub}」。裸发 /task 查看用法。")
+
+
 def _reboot_self() -> None:
     """异步执行 restart.ps1 重启自身（/reboot yes 的落地线程）。
 
@@ -5290,7 +5439,7 @@ COMMANDS = ["/help", "/new", "/exit", "/stop", "/status", "/session", "/sessions
             "/takeover", "/peek", "/observe", "/unobserve", "/unqueue", "/rename",
             "/cwd", "/file", "/mode", "/model", "/mute", "/unmute", "/quiet", "/unquiet",
             "/listen", "/provider", "/handover", "/compact", "/roster", "/qa",
-            "/hud", "/schedule", "/tasks", "/idle", "/skill", "/reboot", "/msg"]
+            "/hud", "/schedule", "/tasks", "/task", "/idle", "/skill", "/reboot", "/msg"]
 
 
 def _expand_cmd(text: str):
@@ -5919,28 +6068,10 @@ def handle_command(chat_id: str, text: str) -> None:
                            "被中断的任务会自动续接，无需重新交代）。")
         log(f"[重启命令] chat={chat_id[-6:]} 用户触发重启")
         threading.Thread(target=_reboot_self, daemon=True).start()
+    elif cmd == "/task":
+        _task_cmd(chat_id, arg)
     elif cmd == "/tasks":
-        # agent 任务跟踪清单（11-24）：task_mcp.py 按聊天分文件登记，这里只读
-        try:
-            rows = json.loads((STATE_DIR / "agent_tasks" / f"{chat_id}.json")
-                              .read_text("utf-8"))
-            rows = rows if isinstance(rows, list) else []
-        except (OSError, json.JSONDecodeError):
-            rows = []
-        if not rows:
-            send_text(chat_id, "本聊天还没有 agent 任务跟踪。agent 执行长任务时会自动"
-                               " create_task（也可直接对它说「建个任务跟踪这个」）。")
-        else:
-            lines = []
-            for r in reversed(rows):
-                mark = "✅" if r.get("status") == "done" else "🟢"
-                ts = datetime.fromtimestamp(r.get("created") or 0).strftime("%m-%d %H:%M")
-                lines.append(f"{mark} {r.get('summary') or '?'}｜{ts}")
-                if r.get("url"):
-                    lines.append(f"   {r['url']}")
-            send_text(chat_id, f"📋 本聊天的 agent 任务（共 {len(rows)} 个）\n\n"
-                               + "\n".join(lines)
-                               + "\n\n总览入口：飞书任务中心「Claude 任务」清单")
+        _tasks_list_cmd(chat_id)
     elif cmd == "/qa":
         a = arg.strip()
         # 只对当前绑定会话生效（11-08 用户要求）：没绑定直接引导

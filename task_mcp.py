@@ -30,6 +30,109 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 TASKLIST_GUID = "ddb3c360-fc8d-4fee-891e-17eadf62e445"   # 「Claude 任务」清单（11-20 建立实测）
 REG_DIR = BASE_DIR / "data" / "agent_tasks"
+# 进展防超限（12-07）：飞书任务 description 硬限 **3000 字符 / 10000 字节**
+# （探针实测错误码 1470400）。用户的定调：进展时间线**完整保留不清退**——快到
+# 上限时自动"收卷"：旧任务置完成并标注续接去向，新开一卷续上（双向标注）。
+PROGRESS_MAX = 200   # 单条进展上限（字）：超限截断并标注，引导模型自我修正
+DESC_SOFT_LIMIT = 2400   # 描述软上限（触发收卷；距硬限 3000 留一条长进展的余量）
+
+
+def _clip_progress(text: str) -> str:
+    """单条进展/结论截断（超限标注，提示模型下次精简）。"""
+    if len(text) <= PROGRESS_MAX:
+        return text
+    return text[:PROGRESS_MAX].rstrip() + "…（已截断——进展请控制在一两句话，细节留在对话里）"
+
+
+def _vol_base(summary: str) -> tuple:
+    """纯逻辑（可单测）：卷标题 → (base, 卷号)。「xx（续 3）」→ ("xx", 3)；
+    无后缀 → (原标题, 1)。续卷再续卷时只认最右一层（「xx（续 2）（续 3）」
+    不会出现——_rollover_task 用本函数剥 base 后再起卷号）。"""
+    m = summary.rsplit("（续 ", 1)
+    if len(m) == 2 and m[0] and m[1].rstrip("）").isdigit() and m[1].rstrip("）"):
+        return m[0], int(m[1].rstrip("）"))
+    return summary, 1
+
+
+def _vol_title(base: str, vol: int) -> str:
+    """卷标题：第 1 卷不带后缀；续卷带「（续 N）」。"""
+    return base if vol <= 1 else f"{base}（续 {vol}）"
+
+
+def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
+    """收卷：旧任务置完成+标注续接去向 → 开新卷（描述首行标注接续来源，
+    本条进展直接写进新卷）→ 登记表换代。返回新卷 guid。
+    用户定调（12-07）：进展时间线完整保留不清退——写满就开新卷续接，
+    原任务关掉（completed），双向标注可互跳。"""
+    from lark_oapi.api.task.v2 import (CreateTaskRequest, InputTask, Member,
+                                       AddTasklistTaskRequest, AddTasklistTaskRequestBody)
+    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    # 卷号：当前任务的卷号与登记表同 base 卷数取大（登记表部分丢失时靠标题后缀兜底）
+    base, cur_vol = _vol_base(summary)
+    same = sum(1 for r in _reg_load(chat_id)
+               if r.get("volume_of") == base
+               or (r.get("summary") or "").rstrip("（续 0123456789）") == base)
+    vol = max(cur_vol, same)
+    new_title = _vol_title(base, vol + 1)
+    # 1) 旧卷收尾：标注续接去向 + 置完成（用户定调：原任务关掉）
+    try:
+        old_desc = (getattr(_get_task(old_guid), "description", "") or "").strip()
+        note = (f"[{_now_tag()}] ✅ 本卷已写满（飞书描述上限），"
+                f"已续接 → 「{new_title}」")
+        if note not in old_desc:
+            _patch_task(old_guid, ["description", "completed_at"],
+                        description=(old_desc + "\n\n" + note).strip(),
+                        completed_at=int(time.time() * 1000))
+    except Exception:
+        pass   # 收尾标注失败不阻塞开卷（登记表与提示仍会指明去向）
+    # 2) 开新卷：描述首行标注接续来源 + 本条进展；挂清单，指派用户（create 同口径）
+    cfg = _cfg()
+    uid = (cfg.get("ALLOWED_USERS", "").split(",")[0] or "").strip()
+    origin = _reg_summary_prefix(chat_id).strip("[]")
+    head = (f"来源：{origin}｜{base}（第 {vol} 卷已写满收卷）\n\n"
+            f"接续：本任务是「{base}」的第 {vol + 1} 卷，前卷的完整进展时间线"
+            f"在任务中心搜索「{base}」可见。")
+    body = (InputTask.builder()
+            .summary((f"[{origin}] {new_title}")[:200])
+            .description(head + "\n\n" + full_entry)
+            .members([Member.builder().id(uid).type("user").role("assignee").build()] if uid else None)
+            .build())
+    req = CreateTaskRequest.builder().request_body(body).user_id_type("open_id").build()
+    resp = _client().task.v2.task.create(req)
+    if not resp.success():
+        raise RuntimeError(f"续接任务创建失败 code={resp.code} msg={resp.msg}")
+    t = resp.data.task
+    guid = t.guid or ""
+    if guid:   # 挂「Claude 任务」清单（与其他任务同口径）
+        try:
+            req2 = (AddTasklistTaskRequest.builder().task_guid(guid).user_id_type("open_id")
+                    .request_body(AddTasklistTaskRequestBody.builder()
+                                  .tasklist_guid(TASKLIST_GUID).build()).build())
+            _client().task.v2.task.add_tasklist(req2)
+        except Exception:
+            pass
+    # 3) 登记表：旧卷置 done（记续接去向），新卷 append（后续 update 默认定位它）
+    rows = _reg_load(chat_id)
+    for r in rows:
+        if r.get("guid") == old_guid and (r.get("status") or "todo") != "done":
+            r["status"] = "done"
+            r["done_at"] = time.time()
+            r["continued_to"] = new_title
+    rows.append({"guid": guid, "summary": new_title,
+                 "url": getattr(t, "url", "") or "", "status": "todo",
+                 "created": time.time(), "volume_of": base})
+    _reg_save(chat_id, rows)
+    _send_text(chat_id, f"📕 任务「{_vol_title(base, vol)}」进展已写满，"
+                        f"已续接为「{new_title}」，后续进展在新任务上继续")
+    return guid
+
+
+def _reg_summary_prefix(chat_id: str) -> str:
+    """标题前缀（来源标识，create_task 同口径：群名 > 会话标签 > 兜底）。"""
+    chat_name = os.environ.get("FEISHU_CHAT_NAME", "").strip()
+    label = os.environ.get("FEISHU_CHAT_LABEL", "").strip()
+    origin = chat_name or label.strip("[]") or "飞书机器人会话"
+    return f"[{origin}] "
 
 _lark = None        # 模块级缓存的 lark client（进程生命周期内复用）
 _env = None
@@ -102,11 +205,13 @@ def _send_text(chat_id: str, text: str) -> None:
         pass   # 提示消息失败静默——任务本体已成功，别让通知路径拖垮工具返回
 
 
-def _resolve_guid(args: dict) -> tuple:
+def _resolve_guid(args: dict, chat_id: str = None) -> tuple:
     """工具入参里的 guid：显式传入优先（可操作登记表外的任务）；否则按登记表
-    取本会话最近的未完成任务。返回 (guid, summary)；找不到返回 (None, 错误说明)。"""
+    取本会话最近的未完成任务。返回 (guid, summary)；找不到返回 (None, 错误说明)。
+    chat_id 参数化（12-07）：bot 的 /task 命令族显式传聊天；分身侧不传默认取
+    环境变量（FEISHU_CHAT_ID），行为不变。"""
     guid = (args.get("task_guid") or "").strip()
-    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
     if guid:
         hit = next((r for r in _reg_load(chat_id) if r.get("guid") == guid), None)
         return guid, (hit or {}).get("summary", "")
@@ -145,13 +250,13 @@ def _now_tag() -> str:
     return datetime.now().strftime("%m-%d %H:%M")
 
 
-def tool_create_task(args: dict) -> dict:
+def tool_create_task(args: dict, chat_id: str = None) -> dict:
     from lark_oapi.api.task.v2 import InputTask, Member, CreateTaskRequest
     from lark_oapi.api.task.v2 import AddTasklistTaskRequest, AddTasklistTaskRequestBody
     summary = (args.get("summary") or "").strip()
     if not summary:
         return {"error": "summary 不能为空（一句话任务名）"}
-    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
     # 来源标识（11-24 用户定调「来源具体到群聊」）：群聊名优先（bot 注入
     # FEISHU_CHAT_NAME，im.v1.chat.get 实测通），单聊/查询失败退回会话标签。
     # 标题带群名=任务中心列表一眼认群；描述首行带「群名｜项目·会话」双定位。
@@ -203,39 +308,55 @@ def tool_create_task(args: dict) -> dict:
                     "完成时用 complete_task 收尾"}
 
 
-def tool_update_task(args: dict) -> dict:
+def tool_update_task(args: dict, chat_id: str = None) -> dict:
     progress = (args.get("progress") or "").strip()
     if not progress:
         return {"error": "progress 不能为空（一句话阶段进展）"}
-    guid, summary = _resolve_guid(args)
+    guid, summary = _resolve_guid(args, chat_id)
     if not guid:
         return {"error": summary}
+    progress = _clip_progress(progress)
+    entry = f"[{_now_tag()}] 进展：{progress}"
     try:
         t = _get_task(guid)
-        desc = (getattr(t, "description", "") or "")
-        if not desc.strip():
+        desc = (getattr(t, "description", "") or "").strip()
+        if not desc:
             desc = "（任务进行中，进展见下方时间线）"
-        desc = f"{desc}\n\n[{_now_tag()}] 进展：{progress}"
-        _patch_task(guid, ["description"], description=desc)
+        if len(desc) + len(entry) + 2 > DESC_SOFT_LIMIT:
+            # 本卷写满：收卷开新卷（本条进展写进新卷），旧卷标注去向并关掉。
+            # 进展时间线完整保留（用户定调 12-07）——分卷不清退。
+            new_guid = _rollover_task(guid, summary, entry)
+            return {"ok": True, "task_guid": new_guid, "summary": summary,
+                    "rolled": True,
+                    "note": "本卷进展已写满，已收卷并续接为新任务（原任务已置完成并"
+                            "标注去向）——后续 update_task/complete_task 不带 task_guid "
+                            "会自动定位新任务，直接继续即可"}
+        _patch_task(guid, ["description"], description=desc + "\n\n" + entry)
     except Exception as e:
         return {"error": f"进展更新失败：{e}"}
     return {"ok": True, "task_guid": guid, "summary": summary,
-            "note": "进展已追加到任务描述（时间线）"}
+            "note": "进展已记录。节奏：每 10-20 分钟或完成关键阶段更新一次，"
+                    "每次一两句话（≤200 字）；**没有新进展就不要更新**——"
+                    "不要为凑节奏报「仍在进行」类空进展"}
 
 
-def tool_complete_task(args: dict) -> dict:
-    guid, summary = _resolve_guid(args)
+def tool_complete_task(args: dict, chat_id: str = None) -> dict:
+    guid, summary = _resolve_guid(args, chat_id)
     if not guid:
         return {"error": summary}
     result = (args.get("result") or "").strip()
-    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    result = _clip_progress(result)
+    chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
     try:
         t = _get_task(guid)
-        desc = (getattr(t, "description", "") or "")
+        desc = (getattr(t, "description", "") or "").strip()
         done_line = f"[{_now_tag()}] ✅ 完成" + (f"：{result}" if result else "")
-        desc = f"{desc}\n\n{done_line}"
+        # 历史超长数据兜底（正常路径不会走到：update 在 2400 就收卷，活动卷恒 <2600）
+        if len(desc) + len(done_line) + 2 > 2900:
+            desc = desc[:2900 - len(done_line) - 40] + "\n…（前文截断，完整时间线见对话）"
         _patch_task(guid, ["description", "completed_at"],
-                    description=desc, completed_at=int(time.time() * 1000))
+                    description=desc + "\n\n" + done_line,
+                    completed_at=int(time.time() * 1000))
     except Exception as e:
         return {"error": f"任务完成失败：{e}"}
     rows = _reg_load(chat_id)
@@ -260,11 +381,13 @@ TOOLS = [
          "required": ["summary"]}},
     {"name": "update_task",
      "description": "给跟踪中的飞书任务追加一条阶段性进展（带时间戳写进任务描述，用户"
-                    "点开任务看时间线）。粒度=完成了一个有意义的子阶段（拿到关键结果、"
-                    "做完一轮验证等），不是每一步工具调用都更新。不传 task_guid 默认"
-                    "更新本会话最近的未完成任务。",
+                    "点开任务看时间线）。**有实质进展才更新：每 10-20 分钟或完成一个关键"
+                    "阶段时更新；没有新进展就不要更新**——不要为凑节奏报「仍在进行」类空"
+                    "进展，长阻塞时报一次卡点即可。**每次一两句话（≤200 字，超长会被截断）**，"
+                    "细节留在对话上下文里。任务描述写满会自动分卷续接（你无需处理，继续用"
+                    "本工具即可）。不传 task_guid 默认更新本会话最近的未完成任务。",
      "inputSchema": {"type": "object", "properties": {
-         "progress": {"type": "string", "description": "进展一句话（如「完成基线测量，吞吐提升 12%」）"},
+         "progress": {"type": "string", "description": "进展一两句话（如「完成基线测量，吞吐提升 12%」；≤200 字）"},
          "task_guid": {"type": "string", "description": "任务 guid（可选，默认本会话最近未完成任务）"}},
          "required": ["progress"]}},
     {"name": "complete_task",
