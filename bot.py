@@ -5175,6 +5175,20 @@ def _save_recovery_slots() -> None:
         log(f"[重启恢复] 落盘失败（本次重启后需用户发消息触发续接）：{e!r}")
 
 
+def _recovery_rows_to_resume(rows: list) -> tuple:
+    """纯逻辑（可单测）：恢复清单 → (待拉起行, 跳过的空闲数)。
+    只恢复 in_turn=True 的——快照时正在跑回合的会话才有"被中断的工作"；
+    in_turn=False ⇔ 上个回合已闭合（result 已交付）⇔ 没有未完成的当轮工作，
+    拉起它们只会烧一次自查回合、打扰群聊（12-07 用户报障："很多不在工作中的
+    会话也被唤醒了"）。崩溃快照的 10s 窗口边界语义不变（注释见调用方）。"""
+    resume = [r for r in rows
+              if isinstance(r, dict) and r.get("chat_id") and r.get("sid")
+              and r.get("in_turn")]
+    skipped = len([r for r in rows if isinstance(r, dict)
+                   and r.get("chat_id") and r.get("sid") and not r.get("in_turn")])
+    return resume, skipped
+
+
 def _recover_interrupted_sessions() -> None:
     """新进程启动时读恢复清单，逐个 --resume 拉起中断会话（12-01 用户需求）。
 
@@ -5197,39 +5211,36 @@ def _recover_interrupted_sessions() -> None:
         pass
     if not isinstance(rows, list) or not rows:
         return
+    # 只拉起快照时正在跑回合的（in_turn=True）；空闲驻留的跳过——它们没有
+    # 未完成的当轮工作，唤醒只是打扰（12-07 用户报障）。10s 崩溃快照的边界
+    # 语义不变：快照 True 实际已收尾 → 多恢复一次自查（无害）；快照 False 后
+    # 10s 内新回合开始且进程死 → 漏恢复（旧版同样漏 10s 内新起会话，非新增风险）
+    rows, n_idle = _recovery_rows_to_resume(rows)
+    if n_idle:
+        log(f"[重启恢复] 跳过 {n_idle} 个空闲驻留分身（回合已闭合，无中断工作）")
+    if not rows:
+        if n_idle:
+            log("[重启恢复] 无正在运行的会话需要恢复")
+        return
     log(f"[重启恢复] 发现 {len(rows)} 个中断会话，逐个拉起（间隔 1.5s）")
-    n_idle = 0   # 落盘快照里就非 in_turn 的（周期兜底场景：会话刚收尾进程还在驻留）
     for row in rows:
         chat = row.get("chat_id")
         sid = row.get("sid")
-        if not chat or not sid:
-            continue
         # 绑定仍在才恢复（/new /exit 之类让位动作发生在落盘前的场景已被排除；
         # 双重防御：绑定没了说明会话已被主动终结，跳过）
         if not _lookup_session(chat):
             log(f"[重启恢复] chat={chat[-6:]} 绑定已不在（跳过）")
             continue
-        # 周期兜底快照的固有模糊：快照≤10s 旧，快照里非 in_turn 的会话大概率
-        # 已自然收尾（进程驻留着，回合跑完了）——恢复它们会让模型多跑一次
-        # "断点检查"回合。半开判死多发于静默期，静默期驻留进程通常是闲置的；
-        # 按快照原样恢复仍是最稳语义（宁可多查一次不断任务），仅对非 in_turn
-        # 的恢复提示措辞轻一点（不吓人）
         log(f"[重启恢复] chat={chat[-6:]} 会话 {sid[:8]}… 拉起")
         threading.Thread(target=run_task, daemon=True,
                          args=(chat, _RECOVERY_PROMPT)).start()
-        if row.get("in_turn"):
-            time.sleep(1.5)
-            try:
-                send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
-                                "已自动续接上下文并让 Claude 从断点继续——"
-                                "进度会随后续消息转发，无需重新交代任务。")
-            except Exception:
-                pass
-        else:
-            n_idle += 1
-    if n_idle:
-        log(f"[重启恢复] 其中 {n_idle} 个快照时非运行态（大概率已自然收尾，"
-            "仍拉起让模型自查断点）")
+        time.sleep(1.5)
+        try:
+            send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
+                            "已自动续接上下文并让 Claude 从断点继续——"
+                            "进度会随后续消息转发，无需重新交代任务。")
+        except Exception:
+            pass
 
 
 def _recovery_loop() -> None:

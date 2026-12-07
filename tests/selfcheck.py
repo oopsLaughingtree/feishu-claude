@@ -81,7 +81,7 @@ check(".gitignore 覆盖 data/ 与 logs/", "data/" in gi and "logs/" in gi)
 WANTED_FUNCS = {"_is_table_sep", "_md_tables_need_blank", "_split_chunks",
                 "_api_err_cn", "_trail_render", "_card_text",
                 "_parent_text_from_message", "_match_relay_target", "_parse_msg_arg",
-                "_vol_base", "_vol_title", "_clip_progress"}
+                "_vol_base", "_vol_title", "_clip_progress", "_recovery_rows_to_resume"}
 WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP",
                   "PROGRESS_MAX", "DESC_SOFT_LIMIT"}
 ns = {"os": os, "sys": sys, "time": __import__("time"),
@@ -241,6 +241,20 @@ if got == WANTED_FUNCS:
     check("base 解析：续卷剥出", f_vb("调优任务（续 3）") == ("调优任务", 3))
     check("base 解析：非卷后缀不动", f_vb("调优任务（重要）") == ("调优任务（重要）", 1))
     check("base 解析：只有后缀不算", f_vb("（续 3）") == ("（续 3）", 1))
+
+    # _recovery_rows_to_resume：重启恢复只拉正在跑回合的（12-07 用户报障修复）
+    f_rr = ns["_recovery_rows_to_resume"]
+    demo = [{"chat_id": "oc_a", "sid": "s1", "in_turn": True},
+            {"chat_id": "oc_b", "sid": "s2", "in_turn": False},
+            {"chat_id": "oc_c", "sid": "s3", "in_turn": False},
+            {"chat_id": "oc_d", "sid": "s4"},          # 旧快照无字段 → 按空闲跳过
+            {"chat_id": "", "sid": "s5", "in_turn": True},   # 残行不算
+            "垃圾行"]
+    resume, skipped = f_rr(demo)
+    check("只恢复 in_turn 的", [r["chat_id"] for r in resume] == ["oc_a"])
+    check("空闲计数=3（含无字段旧行）", skipped == 3)
+    check("空清单安全", f_rr([]) == ([], 0))
+    check("全空闲全跳", f_rr([{"chat_id": "c", "sid": "s", "in_turn": False}]) == ([], 1))
 
 # ---------------- 汇总 ----------------
 print(f"\n{'=' * 46}\n{'全部通过' if not failures else '失败 ' + str(len(failures)) + ' 项: ' + '; '.join(failures)}")
