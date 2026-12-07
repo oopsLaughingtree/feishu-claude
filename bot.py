@@ -173,7 +173,7 @@ HELP_TEXT = """📖 命令列表
 /schedule daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天会话（探索日报等）；every Nm <指令> = 间隔监控（无变化静默不汇报）；list/off/on/del 管理
 /tasks — 本聊天的 agent 任务跟踪列表（agent 长任务自动建；总览在飞书任务中心「Claude 任务」清单）
 /idle [分钟] — 本聊天闲置回收时长（查看/设置；不活跃多久后杀进程，上下文不丢自动续接；reset 恢复全局默认）
-/skill [名称] [要求] — 分身 skill 清单查看 / 显式调用（/skill dataviz 画个柱状图）
+/skill [名称] [要求] — 分身 skill 清单查看 / 显式调用（/skill dataviz 画个柱状图；工作中发送即注入，与普通消息同）
 /reboot [yes] — 重启机器人主进程（AI 失效时的自救命令；不带参数只显示确认提示，/reboot yes 执行）
 /provider [序号|名称] — 查看/切换全局 Claude 供应商；local 子命令绑定本聊天（/provider local <序号|名称>，reset 解绑）
 /unqueue — 取消排队接管
@@ -223,7 +223,7 @@ HELP_MD = """**🧩 会话管理**
 - **/hud** [on|off] — 会话监控 HUD：置顶区常驻卡片显示 Context 占用/缓存命中/首响/吞吐（带本会话基线），劣化自动变黄红并给建议（/compact 等），回合结束自动刷新
 - **/schedule** daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天绑定的会话（探索日报）；**every 30m <指令>** — 间隔监控：每 N 分钟检查一次，无变化只回 [NO-CHANGE] 静默不汇报，变了才详细汇报（建议配 /quiet）；/schedule list 查看，off|on 暂停恢复，del 删除
 - **/tasks** — 本聊天的 agent 任务跟踪列表（agent 执行长任务时自动建飞书任务并更新进展；全局总览在飞书任务中心「Claude 任务」清单）
-- **/skill** [名称] [要求] — 分身 skill 清单查看 / 显式调用（如 /skill dataviz 画个柱状图；清单=内置+用户级+项目级，/skill 无参查看）
+- **/skill** [名称] [要求] — 分身 skill 清单查看 / 显式调用（如 /skill dataviz 画个柱状图；清单=内置+用户级+项目级，/skill 无参查看；**工作中发送即注入**——与普通消息同路，工具间隙被读取）
 - **/reboot** [yes] — 重启机器人主进程（AI 失效时的自救命令——命令解析在 bot 进程不经 AI；需 /reboot yes 二次确认，约 10~20 秒恢复）
 - **/provider** [序号|名称] — 查看/切换全局 Claude 供应商（cc-switch 库；切换即换 key，新起进程生效）；**local 子命令**绑定本聊天：/provider local <序号|名称> 只影响本聊天分身（env 注入子进程，全局不动），/provider local 查看，reset 解绑回全局
 - **/listen** — 群聊免 @ 模式：本群所有消息直接发给机器人（适合只有你+机器人的群）
@@ -5070,32 +5070,21 @@ def _skill_cmd(chat_id: str, arg: str) -> None:
         return
     name = matched["name"]
     ask = f"用 Skill 工具调用 {name} skill" + (f"，要求：{req}" if req else "")
-    payload = json.dumps({"type": "user", "message": {"role": "user",
-                          "content": [{"type": "text", "text": ask}]}},
-                         ensure_ascii=False) + "\n"
     with _running_lock:
         slot = _running.get(sid) or _running.get(chat_id)
         proc = (slot or {}).get("proc")
         if not slot or proc is None or proc.poll() is not None:
-            threading.Thread(target=_spawn_and_skill, args=(chat_id, sid, payload, name),
+            threading.Thread(target=_spawn_and_skill, args=(chat_id, sid, ask, name),
                              daemon=True).start()
             send_text(chat_id, f"🧩 分身进程不在运行——正在 --resume 冷启动并调用 skill「{name}」…")
             return
-        if slot.get("in_turn"):
-            send_text(chat_id, "⏳ 分身正在跑回合，这轮结束后再 /skill（或直接发消息排队）。")
-            return
-        try:
-            with slot["wlock"]:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            slot["last_event"] = time.time()
-            slot["turn_start"] = time.time()
-            slot["in_turn"] = True
-            slot["last_text_block"] = ""
-            slot["last_usage"] = None
-        except (BrokenPipeError, OSError, ValueError):
-            send_text(chat_id, "❌ 写入分身失败（管道可能已断）；稍后重试或直接发消息让分身重建。")
-            return
+    # 分身在跑（含工作中）：与普通文本同路注入——stdin 写入，工具间隙被读取
+    # （12-07 修复：原 in_turn 直接拒绝没有技术依据——payload 就是普通 user 消息，
+    # /compact 的拒绝是因为它是 CLI 会解释执行的 slash 命令，/skill 不是）。
+    # 复用 _write_to_session 拿齐全部写入语义（群公告注入/状态维护），消除手工副本。
+    if not _write_to_session(slot, ask):
+        send_text(chat_id, "❌ 写入分身失败（管道可能已断）；稍后重试或直接发消息让分身重建。")
+        return
     if chat_id in _quiet:
         _start_progress(chat_id, slot)
     else:
@@ -5103,7 +5092,7 @@ def _skill_cmd(chat_id: str, arg: str) -> None:
                            + "，执行中——结果按正常回合转发。")
 
 
-def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
+def _spawn_and_skill(chat_id: str, sid: str, ask: str, name: str) -> None:
     """/skill 冷启动路径：进程不在时 --resume 拉起再注入 Skill 调用（照 _spawn_and_compact）。"""
     with _running_lock:
         key = _task_key(chat_id)
@@ -5123,13 +5112,7 @@ def _spawn_and_skill(chat_id: str, sid: str, payload: str, name: str) -> None:
             return
         slot["proc"] = proc
         _running[key] = slot
-        try:
-            with slot["wlock"]:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            slot["in_turn"] = True
-        except (BrokenPipeError, OSError, ValueError):
-            pass
+    _write_to_session(slot, ask)
     if chat_id in _quiet:
         _start_progress(chat_id, slot)
     else:
