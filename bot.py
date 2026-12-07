@@ -4190,7 +4190,46 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
                            f"「{prompt[:60]}{'…' if len(prompt) > 60 else ''}」\n"
                            "· 注入本聊天绑定的会话（到点自动 --resume 拉起，跑完自动回收）\n"
                            "· /schedule list 查看 · /schedule off " + str(sid) + " 暂停 · /schedule del " + str(sid) + " 删除")
-    elif sub in ("list", ""):
+    elif sub == "":
+        # 裸 /schedule（12-07 用户需求：命令形态帮助直接可见，不用翻文档）——
+        # 帮助 + 本聊天的任务列表一并回显；纯列表仍走 /schedule list
+        help_lines = [
+            "⏰ /schedule 用法",
+            "",
+            "注册：",
+            "· /schedule daily 08:30 <指令> —— 每天到点注入",
+            "· /schedule every 30m <指令> —— 间隔监控（无变化只回 [NO-CHANGE] 静默）",
+            "",
+            "编辑（不换序号，运行状态保留，当天不重复触发）：",
+            "· /schedule edit <序号> prompt <新内容> —— 只改内容（整体替换，非追加）",
+            "· /schedule edit <序号> daily 08:30 [新内容] —— 换时间（省略新内容=只改时间）",
+            "· /schedule edit <序号> every 30m [新内容] —— 换间隔（重新起拍）",
+            "",
+            "管理：",
+            "· /schedule list —— 列表",
+            "· /schedule off|on <序号> —— 暂停/恢复　· /schedule del <序号> —— 删除",
+        ]
+        with _SCHEDULE_LOCK:
+            rows = list(_schedules)
+        mine = [r for r in rows if r["chat_id"] == chat_id]
+        if mine:
+            help_lines += ["", "本聊天的任务："]
+            for r in mine:
+                mark = "✅" if r.get("enabled", True) else "⏸"
+                if r.get("kind") == "every":
+                    iv = r.get("interval_min") or 0
+                    period = f"{iv} 分钟" if iv < 60 else f"{iv // 60} 小时"
+                    help_lines.append(f"{mark} #{r['id']} 每 {period}「{r['prompt'][:36]}…」"
+                                      if len(r["prompt"]) > 36 else
+                                      f"{mark} #{r['id']} 每 {period}「{r['prompt']}」")
+                else:
+                    help_lines.append(f"{mark} #{r['id']} 每天 {r['hhmm']}「{r['prompt'][:36]}…」"
+                                      if len(r["prompt"]) > 36 else
+                                      f"{mark} #{r['id']} 每天 {r['hhmm']}「{r['prompt']}」")
+        else:
+            help_lines += ["", "本聊天还没有定时任务。"]
+        send_text(chat_id, "\n".join(help_lines))
+    elif sub == "list":
         with _SCHEDULE_LOCK:
             rows = list(_schedules)
         if not rows:
@@ -4347,9 +4386,12 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
         else:
             send_text(chat_id, f"❌ 没有找到 #{tid}（/schedule list 查看序号）。")
     else:
-        send_text(chat_id, "用法：/schedule daily 08:30 <探索指令>  注册\n"
+        send_text(chat_id, f"用法：/schedule daily 08:30 <探索指令>  注册\n"
+                           "　　　/schedule every 30m <监控指令>  注册（变了才汇报）\n"
+                           "　　　/schedule edit <序号> daily 08:30|every 30m|prompt <新内容>  编辑\n"
                            "　　　/schedule list  列表　/schedule off|on <序号>  暂停/恢复\n"
-                           "　　　/schedule del <序号>  删除")
+                           "　　　/schedule del <序号>  删除\n"
+                           "（裸发 /schedule 查看完整用法）")
 
 
 # ---------------- 飞书文件接收（11-12 用户批准：发文件→bot 下载→Claude 读取分析） ----------------
