@@ -172,7 +172,7 @@ HELP_TEXT = """📖 命令列表
 /hud [on|off] — 会话监控 HUD：置顶区常驻卡显示 Context/缓存/首响/吞吐（带基线），劣化变黄红给建议
 /schedule daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天会话（探索日报等）；every Nm <指令> = 间隔监控（无变化静默不汇报）；list/off/on/del 管理
 /tasks — 本聊天的任务清单（agent 长任务自动建；总览在飞书任务中心「Claude 任务」清单）
-/task <create|update|done|list> — 任务命令族（裸发 /task 看用法；create 布置任务：分身建卡+执行+汇报）
+/task <create|update|done|list> — 任务命令族（裸发 /task 看用法；create 后跟任务要求=提示词，标题分身自己拟）
 /idle [分钟] — 本聊天闲置回收时长（查看/设置；不活跃多久后杀进程，上下文不丢自动续接；reset 恢复全局默认）
 /skill [名称] [要求] — 分身 skill 清单查看 / 显式调用（/skill dataviz 画个柱状图；工作中发送即注入，与普通消息同）
 /reboot [yes] — 重启机器人主进程（AI 失效时的自救命令；不带参数只显示确认提示，/reboot yes 执行）
@@ -224,7 +224,7 @@ HELP_MD = """**🧩 会话管理**
 - **/hud** [on|off] — 会话监控 HUD：置顶区常驻卡片显示 Context 占用/缓存命中/首响/吞吐（带本会话基线），劣化自动变黄红并给建议（/compact 等），回合结束自动刷新
 - **/schedule** daily 08:30 <指令> — 定时任务：每天到点把指令注入本聊天绑定的会话（探索日报）；**every 30m <指令>** — 间隔监控：每 N 分钟检查一次，无变化只回 [NO-CHANGE] 静默不汇报，变了才详细汇报（建议配 /quiet）；/schedule list 查看，off|on 暂停恢复，del 删除
 - **/tasks** — 本聊天的任务清单（agent 执行长任务时自动建飞书任务并更新进展；全局总览在飞书任务中心「Claude 任务」清单）
-- **/task** <create|update|done|list> — 任务命令族（**裸发 /task 看完整用法**；`/task create 调优批次3` **布置任务**：分身建卡并开始执行、按节奏汇报进展）
+- **/task** <create|update|done|list> — 任务命令族（**裸发 /task 看完整用法**；`/task create 把调优实验跑完` **布置任务**：内容是给分身的提示词，标题它自己拟、建卡执行并按节奏汇报）
 - **/skill** [名称] [要求] — 分身 skill 清单查看 / 显式调用（如 /skill dataviz 画个柱状图；清单=内置+用户级+项目级，/skill 无参查看；**工作中发送即注入**——与普通消息同路，工具间隙被读取）
 - **/reboot** [yes] — 重启机器人主进程（AI 失效时的自救命令——命令解析在 bot 进程不经 AI；需 /reboot yes 二次确认，约 10~20 秒恢复）
 - **/provider** [序号|名称] — 查看/切换全局 Claude 供应商（cc-switch 库；切换即换 key，新起进程生效）；**local 子命令**绑定本聊天：/provider local <序号|名称> 只影响本聊天分身（env 注入子进程，全局不动），/provider local 查看，reset 解绑回全局
@@ -5382,8 +5382,9 @@ def _task_cmd(chat_id: str, arg: str) -> None:
         send_text(chat_id, "\n".join([
             "📋 /task 用法",
             "",
-            "· /task create <标题> —— **布置任务**：标题你定，分身负责建卡"
-            "（create_task）、执行并按节奏汇报进展（不在的话自动拉起）",
+            "· /task create <任务要求> —— **布置任务**：内容=给分身的提示词"
+            "（标题分身自己拟），它建卡（create_task）、执行并按节奏汇报进展"
+            "（不在的话自动拉起）",
             "· /task update <进展> —— 手动替最近未完成任务补一条进展（一般用不上——"
             "进展由分身维护，这是你的手动口子）",
             "· /task done [结论] —— 手动完成最近未完成任务（可带一句结论）",
@@ -5394,20 +5395,24 @@ def _task_cmd(chat_id: str, arg: str) -> None:
         ]))
         return
     if sub == "create":
-        # 布置任务（12-07 定稿：用户定标题，建卡+执行+汇报全归分身）——bot 不代建，
-        # 指令经 run_task 注入：醒着的分身工具间隙读到，睡眠的自动 --resume 拉起。
-        # 后续进展由分身 update_task 维护（节奏提醒/看门狗/分卷全套兜着）。
+        # 布置任务（12-07 定稿两轮修正：后跟内容=给分身的提示词/任务要求，标题
+        # 由分身自己拟；建卡/执行/汇报全归分身）——bot 不代建，指令经 run_task
+        # 注入：醒着的分身工具间隙读到，睡眠的自动 --resume 拉起。后续进展由
+        # 分身 update_task 维护（节奏/看门狗/分卷全套兜着）。
         if not rest:
-            send_text(chat_id, "用法：/task create <标题>（例：/task create 调优实验批次 3）")
+            send_text(chat_id, "用法：/task create <任务要求>（例：/task create 把调优实验"
+                               "跑完并对比批次2基线）——标题由分身自己拟")
             return
-        prompt = (f"[任务布置] 用户通过 /task create 布置任务：「{rest}」。\n"
-                  f"请：① 用 create_task 工具创建飞书任务（summary 用「{rest}」，"
-                  f"description 一句话说明目标）；② 创建后直接开始执行这个任务；"
+        prompt = (f"[任务布置] 用户通过 /task create 布置了任务，要求如下：\n"
+                  f"「{rest}」\n"
+                  f"请：① 自己给这个任务拟一个简短的标题（一句话任务名），用 "
+                  f"create_task 工具建卡（summary 用你拟的标题，description 里写"
+                  f"目标——用户的要求原文一并写入）；② 创建后直接开始执行；"
                   f"③ 执行期间按节奏（每 10-20 分钟或完成关键阶段）用 update_task "
                   f"汇报进展（一两句话，没有实质进展就不更新），完成后用 "
                   f"complete_task 收尾。")
         run_task(chat_id, prompt)
-        send_text(chat_id, f"📋 已布置任务「{rest}」——分身将建卡并开始执行"
+        send_text(chat_id, "📋 任务已布置给分身——它会自己拟标题建卡并开始执行"
                            "（不在的话会自动拉起），进展按节奏更新到任务卡。")
         return
     if sub == "update":
