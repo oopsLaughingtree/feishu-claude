@@ -80,18 +80,21 @@ check(".gitignore 覆盖 data/ 与 logs/", "data/" in gi and "logs/" in gi)
 # ---------------- 3. 纯函数行为（ast 提取，exec 到受控命名空间） ----------------
 WANTED_FUNCS = {"_is_table_sep", "_md_tables_need_blank", "_split_chunks",
                 "_api_err_cn", "_trail_render", "_card_text",
-                "_parent_text_from_message", "_match_relay_target", "_parse_msg_arg"}
-WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP"}
+                "_parent_text_from_message", "_match_relay_target", "_parse_msg_arg",
+                "_trail_rebuild", "_clip_progress"}
+WANTED_ASSIGNS = {"MAX_CHUNK", "_API_ERR_CN", "PROGRESS_TRAIL_KEEP",
+                  "PROGRESS_MAX", "TRAIL_KEEP"}
 ns = {"os": os, "sys": sys, "time": __import__("time"),
       "json": __import__("json"), "re": __import__("re")}
 got = set()
-for node in tree.body:
-    if isinstance(node, ast.FunctionDef) and node.name in WANTED_FUNCS:
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
-        got.add(node.name)
-    elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in WANTED_ASSIGNS for t in node.targets):
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
+for _fname, _src in sources.items():
+    for node in ast.parse(_src).body:
+        if isinstance(node, ast.FunctionDef) and node.name in WANTED_FUNCS:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
+            got.add(node.name)
+        elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in WANTED_ASSIGNS for t in node.targets):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<extract>", "exec"), ns)
 check(f"纯函数提取成功（{sorted(got)}）", got == WANTED_FUNCS)
 
 if got == WANTED_FUNCS:
@@ -224,6 +227,23 @@ if got == WANTED_FUNCS:
     check("歧义目标不切分", f_pa("News 看看", AG) == (None, None, None))
     check("内容含冒号不误切", f_pa("Dev Bot: 查 http://x:8080", AG)
           == ("oc_a1", "Dev Bot", "查 http://x:8080"))
+
+    # _clip_progress / _trail_rebuild：任务进展防超限双闸（12-07 功能，task_mcp.py）
+    f_cp, f_tr = ns["_clip_progress"], ns["_trail_rebuild"]
+    check("短进展原样", f_cp("完成基线测量，吞吐提升 12%") == "完成基线测量，吞吐提升 12%")
+    long_p = f_cp("字" * 500)
+    check("长进展截断到 200+标注", len(long_p) < 250 and long_p.startswith("字" * 200)
+          and "已截断" in long_p)
+    # 滚动窗口：head 恒留，旧的挤出
+    desc = "来源：Dev Bot｜msagent·8095050d"
+    for i in range(12):
+        desc = f_tr(desc, f"[12-07 10:{i:02d}] 进展：第 {i} 条")
+    check("头部来源行恒留", desc.startswith("来源：Dev Bot"))
+    check("只保留最近 8 条进展", desc.count("] 进展：") == 8)
+    check("最老的已挤出", "第 3 条" not in desc and "第 4 条" in desc)
+    check("完成行同走窗口", f_tr("来源：x", "[12-07 11:00] ✅ 完成：done").endswith("✅ 完成：done"))
+    check("无条目旧形态安全", f_tr("（任务进行中）", "[12-07 11:00] 进展：第一条")
+          == "（任务进行中）\n\n[12-07 11:00] 进展：第一条")
 
 # ---------------- 汇总 ----------------
 print(f"\n{'=' * 46}\n{'全部通过' if not failures else '失败 ' + str(len(failures)) + ' 项: ' + '; '.join(failures)}")

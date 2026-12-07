@@ -30,6 +30,29 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 TASKLIST_GUID = "ddb3c360-fc8d-4fee-891e-17eadf62e445"   # 「Claude 任务」清单（11-20 建立实测）
 REG_DIR = BASE_DIR / "data" / "agent_tasks"
+# 进展防超限（12-07 用户需求：agent 常汇报长篇，description 无界累积导致任务内容
+# 超限）。双闸：单条进展截断 + 时间线滚动窗口——任务卡是进度条不是工作日志，
+# 细节留在对话上下文里。
+PROGRESS_MAX = 200   # 单条进展上限（字）：超限截断并标注，引导模型自我修正
+TRAIL_KEEP = 8       # 描述时间线保留的进展条数（旧的挤出丢弃，头部来源行恒留）
+
+
+def _trail_rebuild(desc: str, new_entry: str) -> str:
+    """描述滚动重建：head（来源行）+ 最近 TRAIL_KEEP-1 条旧进展 + 新条目。
+    进展条目形态「[MM-DD HH:MM] 进展：…」（complete 的是「…完成：…」），
+    按「\\n\\n[」分段识别；无条目的旧形态 desc 也安全（整段当 head 保留）。"""
+    parts = desc.split("\n\n[")
+    head = parts[0].strip()
+    olds = ["[" + p for p in parts[1:]]
+    keep = olds[-(TRAIL_KEEP - 1):]
+    return "\n\n".join([head] + keep + [new_entry]).strip()
+
+
+def _clip_progress(text: str) -> str:
+    """单条进展/结论截断（超限标注，提示模型下次精简）。"""
+    if len(text) <= PROGRESS_MAX:
+        return text
+    return text[:PROGRESS_MAX].rstrip() + "…（已截断——进展请控制在一两句话，细节留在对话里）"
 
 _lark = None        # 模块级缓存的 lark client（进程生命周期内复用）
 _env = None
@@ -210,17 +233,19 @@ def tool_update_task(args: dict) -> dict:
     guid, summary = _resolve_guid(args)
     if not guid:
         return {"error": summary}
+    progress = _clip_progress(progress)
     try:
         t = _get_task(guid)
-        desc = (getattr(t, "description", "") or "")
-        if not desc.strip():
+        desc = (getattr(t, "description", "") or "").strip()
+        if not desc:
             desc = "（任务进行中，进展见下方时间线）"
-        desc = f"{desc}\n\n[{_now_tag()}] 进展：{progress}"
+        desc = _trail_rebuild(desc, f"[{_now_tag()}] 进展：{progress}")
         _patch_task(guid, ["description"], description=desc)
     except Exception as e:
         return {"error": f"进展更新失败：{e}"}
     return {"ok": True, "task_guid": guid, "summary": summary,
-            "note": "进展已追加到任务描述（时间线）"}
+            "note": "进展已记录（时间线滚动保留最近 8 条）。节奏参考：每 10-20 分钟"
+                    "或完成一个关键阶段就更新一次，每次一两句话即可"}
 
 
 def tool_complete_task(args: dict) -> dict:
@@ -228,12 +253,13 @@ def tool_complete_task(args: dict) -> dict:
     if not guid:
         return {"error": summary}
     result = (args.get("result") or "").strip()
+    result = _clip_progress(result)
     chat_id = os.environ.get("FEISHU_CHAT_ID", "")
     try:
         t = _get_task(guid)
-        desc = (getattr(t, "description", "") or "")
+        desc = (getattr(t, "description", "") or "").strip()
         done_line = f"[{_now_tag()}] ✅ 完成" + (f"：{result}" if result else "")
-        desc = f"{desc}\n\n{done_line}"
+        desc = _trail_rebuild(desc, done_line)
         _patch_task(guid, ["description", "completed_at"],
                     description=desc, completed_at=int(time.time() * 1000))
     except Exception as e:
@@ -260,11 +286,12 @@ TOOLS = [
          "required": ["summary"]}},
     {"name": "update_task",
      "description": "给跟踪中的飞书任务追加一条阶段性进展（带时间戳写进任务描述，用户"
-                    "点开任务看时间线）。粒度=完成了一个有意义的子阶段（拿到关键结果、"
-                    "做完一轮验证等），不是每一步工具调用都更新。不传 task_guid 默认"
+                    "点开任务看时间线）。**节奏：每 10-20 分钟或完成一个关键阶段就更新一次**"
+                    "——长程任务不要拖到结束才汇报；**每次一两句话（≤200 字，超长会被截断）**，"
+                    "细节留在对话上下文里，任务卡是进度条不是工作日志。不传 task_guid 默认"
                     "更新本会话最近的未完成任务。",
      "inputSchema": {"type": "object", "properties": {
-         "progress": {"type": "string", "description": "进展一句话（如「完成基线测量，吞吐提升 12%」）"},
+         "progress": {"type": "string", "description": "进展一两句话（如「完成基线测量，吞吐提升 12%」；≤200 字）"},
          "task_guid": {"type": "string", "description": "任务 guid（可选，默认本会话最近未完成任务）"}},
          "required": ["progress"]}},
     {"name": "complete_task",
