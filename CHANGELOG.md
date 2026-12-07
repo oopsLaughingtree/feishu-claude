@@ -9,9 +9,10 @@
 
 ### /task 命令族：任务系统的用户侧统一入口
 - **用户需求**：create_task/update_task 是分身的 MCP 工具，用户敲不了——隔阂。定调 `/task` 命令族 + 裸发自解释帮助。
-- **形态**：`/task create <标题>`（bot 直接建卡：挂「Claude 任务」清单、指派用户、带群名标签——**分身后续 update_task 自动接上**，登记表同源）；`/task update <进展>` / `/task done [结论]`（手动口子，同一套截断/分卷/登记表语义）；`/task list`（同 /tasks，渲染逻辑提取为 `_tasks_list_cmd` 共用，读盘改走 `_agent_task_rows` 容错封装）；裸发 `/task` 显示全部子命令与功能。
-- **实现**：task_mcp 三工具 + `_resolve_guid` 参数化 `chat_id`（默认取环境变量，分身侧行为零变化）；bot 侧 `import task_mcp` 复用全部实现（登记表/API/分卷），不做平行副本。帮助文本（HELP_TEXT/HELP_MD）与 /tasks 文案同步。
-- 验证：打桩端到端六段（裸发帮助/create 登记+原生回执双通道/update 参数化链路真跑/done/list 共用/未知子命令兜底）+ selfcheck 全绿。
+- **create 语义（12-07 定稿迭代）**：`/task create <标题>` 是**布置任务**——标题用户定，建卡/执行/汇报全归分身：指令经 run_task 注入（醒着的分身工具间隙读到、睡眠的自动拉起），文本明确写"create_task 建卡（用该标题）→ 直接执行 → 按 10-20 分钟节奏 update_task 汇报（没实质进展不更新）→ complete_task 收尾"。bot 不代建（初版 bot 直接建卡被否——用户要的是让 agent 建）。布置后进展更新由四层既定约束兜底：指令纪律（注入即带）+ 工具描述 + 截断/分卷硬约束 + 20 分钟看门狗催更。
+- **update/done**：用户手动口子（bot 直接调 task_mcp 同源实现）；`/task list` 同 /tasks；裸发 `/task` 显示全部子命令与功能。
+- **实现**：task_mcp 三工具 + `_resolve_guid` 参数化 `chat_id`（默认取环境变量，分身侧行为零变化）；帮助文本同步。
+- 验证：打桩端到端——布置指令四要素断言（建卡/执行/节奏/收尾）→ 分身建卡登记表就位 → 600 字进展截断 200+标注 → 看门狗接管条件成立（todo+in_turn），四层闭环 + selfcheck 全绿。
 
 ### 任务纪律的无任务盲区兜底
 - **用户审视发现的盲区**：汇报纪律（截断/分卷/催更）全部挂在「agent 用 create_task 建过任务」上——update/complete 只能操作登记表任务、看门狗只扫登记表；agent 接了长任务但没建跟踪时整套静默失效。
