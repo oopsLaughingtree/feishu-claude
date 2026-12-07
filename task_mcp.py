@@ -205,11 +205,13 @@ def _send_text(chat_id: str, text: str) -> None:
         pass   # 提示消息失败静默——任务本体已成功，别让通知路径拖垮工具返回
 
 
-def _resolve_guid(args: dict) -> tuple:
+def _resolve_guid(args: dict, chat_id: str = None) -> tuple:
     """工具入参里的 guid：显式传入优先（可操作登记表外的任务）；否则按登记表
-    取本会话最近的未完成任务。返回 (guid, summary)；找不到返回 (None, 错误说明)。"""
+    取本会话最近的未完成任务。返回 (guid, summary)；找不到返回 (None, 错误说明)。
+    chat_id 参数化（12-07）：bot 的 /task 命令族显式传聊天；分身侧不传默认取
+    环境变量（FEISHU_CHAT_ID），行为不变。"""
     guid = (args.get("task_guid") or "").strip()
-    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
     if guid:
         hit = next((r for r in _reg_load(chat_id) if r.get("guid") == guid), None)
         return guid, (hit or {}).get("summary", "")
@@ -248,13 +250,13 @@ def _now_tag() -> str:
     return datetime.now().strftime("%m-%d %H:%M")
 
 
-def tool_create_task(args: dict) -> dict:
+def tool_create_task(args: dict, chat_id: str = None) -> dict:
     from lark_oapi.api.task.v2 import InputTask, Member, CreateTaskRequest
     from lark_oapi.api.task.v2 import AddTasklistTaskRequest, AddTasklistTaskRequestBody
     summary = (args.get("summary") or "").strip()
     if not summary:
         return {"error": "summary 不能为空（一句话任务名）"}
-    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
     # 来源标识（11-24 用户定调「来源具体到群聊」）：群聊名优先（bot 注入
     # FEISHU_CHAT_NAME，im.v1.chat.get 实测通），单聊/查询失败退回会话标签。
     # 标题带群名=任务中心列表一眼认群；描述首行带「群名｜项目·会话」双定位。
@@ -306,11 +308,11 @@ def tool_create_task(args: dict) -> dict:
                     "完成时用 complete_task 收尾"}
 
 
-def tool_update_task(args: dict) -> dict:
+def tool_update_task(args: dict, chat_id: str = None) -> dict:
     progress = (args.get("progress") or "").strip()
     if not progress:
         return {"error": "progress 不能为空（一句话阶段进展）"}
-    guid, summary = _resolve_guid(args)
+    guid, summary = _resolve_guid(args, chat_id)
     if not guid:
         return {"error": summary}
     progress = _clip_progress(progress)
@@ -338,13 +340,13 @@ def tool_update_task(args: dict) -> dict:
                     "不要为凑节奏报「仍在进行」类空进展"}
 
 
-def tool_complete_task(args: dict) -> dict:
-    guid, summary = _resolve_guid(args)
+def tool_complete_task(args: dict, chat_id: str = None) -> dict:
+    guid, summary = _resolve_guid(args, chat_id)
     if not guid:
         return {"error": summary}
     result = (args.get("result") or "").strip()
     result = _clip_progress(result)
-    chat_id = os.environ.get("FEISHU_CHAT_ID", "")
+    chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
     try:
         t = _get_task(guid)
         desc = (getattr(t, "description", "") or "").strip()
