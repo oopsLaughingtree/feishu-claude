@@ -5249,11 +5249,21 @@ def _recovery_loop() -> None:
 # 注入机制现成）。提醒是"拍肩膀"不是门禁——模型不配合也不阻塞任务。
 TASK_UPDATE_REMIND_MIN = 20    # 进行中任务的无更新阈值（分钟）——12-07 从 30 收紧：10-20 分钟是 update_task 的建议节奏，超 20 分钟未动静就该补一条
 _TASK_REMIND_GAP = 15 * 60     # 两次提醒的最小间隔（秒）：避免每轮 tick 都催
+# 无任务兜底（12-07 用户审视发现的盲区）：汇报纪律（截断/分卷/催更）全部挂在
+# "agent 用 create_task 建过任务"上——agent 接长任务但没建跟踪时整套静默失效。
+# 兜底：单回合连续跑超此时长且登记表零进行中任务 → 注入一次建任务建议
+# （每分身生命周期只提一次，不唠叨；建了之后走常规催更链）。
+_TASK_NAG_AFTER = 40 * 60      # 秒
 _TASK_REMIND_TEXT = ("[任务跟踪提醒] 你有进行中的飞书任务（{summary}）已 {mins:.0f} 分钟"
                      "未更新进展。**有实质进展就现在用 update_task 补一条**（一两句话、"
                      "≤200 字）；**如果确实没有新进展（长工具仍在跑等），忽略本提醒**——"
                      "不要为凑节奏报空进展，等有实质进展再更新。此提醒由外部系统自动"
                      "触发，不用回复用户。]")
+_TASK_NAG_TEXT = ("[任务跟踪建议] 本回合已连续运行 {mins:.0f} 分钟且没有任何任务跟踪。"
+                  "如果这是一个多阶段的长任务，建议现在用 create_task 建一条飞书任务、"
+                  "之后按节奏 update_task 汇报进展（用户在飞书任务中心可随时查看）；"
+                  "如果任务马上收尾或很简单，忽略本提示即可。此提醒由外部系统自动"
+                  "触发，不用回复用户。]")
 
 
 def _agent_task_rows(chat_id: str) -> list:
@@ -5287,6 +5297,25 @@ def _task_remind_loop() -> None:
                 open_tasks = [r for r in rows
                               if (r.get("status") or "todo") != "done"]
                 if not open_tasks:
+                    # 无任务兜底（12-07）：长回合+零任务跟踪 → 建议建任务（一次性）
+                    if not slot.get("p_task_nagged") \
+                            and now - slot.get("turn_start", now) > _TASK_NAG_AFTER:
+                        payload = json.dumps({"type": "user", "message": {"role": "user",
+                                             "content": [{"type": "text",
+                                                          "text": _TASK_NAG_TEXT.format(
+                                                              mins=(now - slot.get("turn_start", now)) / 60)}]}},
+                                            ensure_ascii=False) + "\n"
+                        proc = slot["proc"]
+                        try:
+                            with slot["wlock"]:
+                                proc.stdin.write(payload)
+                                proc.stdin.flush()
+                            slot["p_task_nagged"] = True
+                            slot["last_event"] = time.time()
+                            log(f"[任务建议] chat={chat_id[-6:]} 回合已跑 "
+                                f"{(now - slot.get('turn_start', now)) / 60:.0f} 分钟且零任务跟踪，已注入建任务建议（一次性）")
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
                     continue
                 reg = STATE_DIR / "agent_tasks" / f"{chat_id}.json"
                 last_touch = reg.stat().st_mtime if reg.exists() else 0
