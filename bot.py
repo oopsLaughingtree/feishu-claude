@@ -5453,25 +5453,18 @@ def _task_cmd(chat_id: str, arg: str) -> None:
         ]))
         return
     if sub == "create":
-        # 布置任务（12-07 定稿两轮修正：后跟内容=给分身的提示词/任务要求，标题
-        # 由分身自己拟；建卡/执行/汇报全归分身）——bot 不代建，指令经 run_task
-        # 注入：醒着的分身工具间隙读到，睡眠的自动 --resume 拉起。后续进展由
-        # 分身 update_task 维护（节奏/看门狗/分卷全套兜着）。
+        # 布置任务（12-08 减负定稿）：注入只携带"任务原文 + 触发建卡"的动作意图，
+        # 汇报节奏/收尾等纪律不在这里重复——它们长在工具描述（update_task 说明）
+        # 与看门狗上（单一事实源，命令说教只会越写越重）。标题分身自拟；醒着的
+        # 工具间隙读到，睡眠的自动 --resume 拉起。
         if not rest:
             send_text(chat_id, "用法：/task create <任务要求>（例：/task create 把调优实验"
                                "跑完并对比批次2基线）——标题由分身自己拟")
             return
-        prompt = (f"[任务布置] 用户通过 /task create 布置了任务，要求如下：\n"
-                  f"「{rest}」\n"
-                  f"请：① 自己给这个任务拟一个简短的标题（一句话任务名），用 "
-                  f"create_task 工具建卡（summary 用你拟的标题，description 里写"
-                  f"目标——用户的要求原文一并写入）；② 创建后直接开始执行；"
-                  f"③ 执行期间按节奏（每 10-20 分钟或完成关键阶段）用 update_task "
-                  f"汇报进展（一两句话，没有实质进展就不更新），完成后用 "
-                  f"complete_task 收尾。")
+        prompt = (f"[任务布置] 用户布置了任务：\n{rest}\n"
+                  f"（用 create_task 建卡跟踪并开始执行；汇报节奏按 update_task 的说明。）")
         run_task(chat_id, prompt)
-        send_text(chat_id, "📋 任务已布置给分身——它会自己拟标题建卡并开始执行"
-                           "（不在的话会自动拉起），进展按节奏更新到任务卡。")
+        send_text(chat_id, "📋 任务已布置给分身——建卡、执行、按节奏汇报进展。")
         return
     if sub == "update":
         if not rest:

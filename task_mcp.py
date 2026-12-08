@@ -304,8 +304,9 @@ def tool_create_task(args: dict, chat_id: str = None) -> dict:
     _send_text(chat_id, f"📋 已创建任务跟踪：{full_summary}\n"
                         f"进展会自动更新到任务描述（任务中心「Claude 任务」清单可见）")
     return {"task_guid": guid, "summary": full_summary,
-            "note": "已指派给用户并在飞书任务中心可见；阶段性进展用 update_task，"
-                    "完成时用 complete_task 收尾"}
+            "note": "已指派给用户并在飞书任务中心可见。汇报节奏：每 10-20 分钟或"
+                    "完成关键阶段用 update_task 补一两句（没有实质进展就不更新，"
+                    "不报「仍在进行」类空进展）；完成时用 complete_task 收尾。"}
 
 
 def tool_update_task(args: dict, chat_id: str = None) -> dict:
