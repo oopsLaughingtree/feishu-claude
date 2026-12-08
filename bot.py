@@ -2551,6 +2551,15 @@ def _spawn_claude(chat_id: str, session_id):
         cmd += ["--permission-prompt-tool", "mcp__feishu__request_permission"]
     cmd += ["--mcp-config", json.dumps({"mcpServers": mcp_servers},
                                        separators=(",", ":"))]
+    # 用户级 skill 可达性（12-08 定谳：headless 分身不装载 ~/.claude/skills——
+    # Skill 工具对它们报 Unknown skill，新群分身调 m-mode 实锤。降级指引：报
+    # Unknown 时直接 Read SKILL.md 执行，同目录的 bundled 文件同样可 Read——
+    # m-mode（mstack 体系）等按路径自读的设计天然兼容）
+    cmd += ["--append-system-prompt",
+            "用户级 skills 存放在 ~/.claude/skills/<name>/SKILL.md，但本进程的 Skill "
+            "工具不装载它们。用户要求使用某个 skill 而 Skill 工具报 Unknown skill "
+            "时，直接 Read 对应的 SKILL.md 并按其内容执行；SKILL.md 引用的同目录"
+            "其他文件（playbook/worker 等）同样可 Read 使用。"]
     if CLAUDE_EXTRA_ARGS:
         cmd += shlex.split(CLAUDE_EXTRA_ARGS)
     # 聊天级模型（/model 设置）：显式指定优先级最高，压过 settings.json 与 env 别名
