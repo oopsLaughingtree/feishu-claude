@@ -356,6 +356,41 @@ def save_listen() -> None:
             pass
 
 
+# 两人群自动免 @ 判定缓存（12-08）：chat_id -> 是否两人群；判定一次终身有效
+# （会话内存级，重启重查一次无妨）。手动 /listen 关闭后不重开——缓存挡住。
+_duo_group_lock = threading.Lock()
+_duo_group: dict = {}
+
+
+def _maybe_auto_listen(chat_id: str) -> bool:
+    """两人群（你+bot）自动开 listen（12-08 用户需求）。
+
+    判定=chat.get 的 member_count==2（bot 在群里的两人群必然是你+bot；白名单
+    在上游已拦外人）。查询失败不缓存（下次消息再试）；判定结果缓存每群一次；
+    返回 True=本次刚开启（调用方发提示）。"""
+    with _duo_group_lock:
+        if chat_id in _duo_group:
+            return False
+    try:
+        req = GetChatRequest.builder().chat_id(chat_id).build()
+        resp = api.im.v1.chat.get(req)
+        if not (resp and resp.success() and resp.data):
+            return False   # 查询失败（业务/网络）本次跳过不缓存，下次消息再试
+        duo = int(getattr(resp.data, "member_count", 0) or 0) == 2
+    except Exception:
+        return False
+    with _duo_group_lock:
+        _duo_group[chat_id] = duo
+    if not duo:
+        return False
+    with _listen_lock:
+        if chat_id in _listen:
+            return False
+        _listen.add(chat_id)
+    save_listen()
+    return True
+
+
 # ---------------- 静默模式 / 权限模式覆盖（/quiet /mode 维护，均按聊天独立落盘） ----------------
 # 静默模式：开着时本聊天不转发过程性输出（思考文本/🔧 工具调用），改为回合状态卡
 # （_start_progress：spinner 动画+计时+当前阶段，result 时定格），再推权限确认卡片、
@@ -6396,6 +6431,15 @@ def on_message(event: P2ImMessageReceiveV1) -> None:
         if _chat_types.get(chat_id) != msg.chat_type:   # 类型只在变化时落盘（低频）
             _chat_types[chat_id] = msg.chat_type
             save_chat_types()
+
+        # 两人群（你+bot）自动免 @ 直连（12-08 用户需求：建群只有我和 bot 就默认
+        # listen）。判定一次即缓存——含"非两人群"也缓存，避免每条消息查 API；
+        # 用户手动 /listen 关闭后不再自动重开（判定已记，尊重手动选择）
+        if msg.chat_type == "group" and chat_id not in _listen \
+                and _maybe_auto_listen(chat_id):
+            threading.Thread(target=send_text, args=(chat_id,
+                "👥 检测到本群只有你和我，已自动开启免 @ 直连模式"
+                "（所有消息直接处理，无需 @机器人；发 /listen 可关闭）。"), daemon=True).start()
 
         # 文件/图片消息（11-12）：下载→分流抽取→转 Claude 读取分析。
         # 群聊与文本同口径：仅 /listen 开启的群响应（文件消息不带 @ 机制）。
