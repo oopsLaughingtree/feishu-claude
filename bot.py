@@ -4243,7 +4243,9 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
             mark = "✅" if r.get("enabled", True) else "⏸"
             here = "（本聊天）" if r["chat_id"] == chat_id else ""
             label = (_chat_label(r["chat_id"]) or (r["chat_id"] or "?")[-6:]) + here
-            pv = r["prompt"][:36] + ("…" if len(r["prompt"]) > 36 else "")
+            # 指令原文完整展示（12-08 用户需求：list 要能看全 prompt，不截断——
+            # send_text 自带超长分段，条目多/指令长都不丢内容）
+            pv = r["prompt"]
             if r.get("kind") == "every":
                 iv = r.get("interval_min") or 0
                 period = f"{iv} 分钟" if iv < 60 else f"{iv // 60} 小时"
@@ -4251,11 +4253,11 @@ def _schedule_cmd(chat_id: str, arg: str) -> None:
                 last = ("从未" if ts <= 0 else
                         datetime.fromtimestamp(ts).strftime("%m-%d %H:%M"))
                 lines.append(f"{mark} #{r['id']} 每 {period} → {label}｜上次 {last}\n"
-                             f"    {pv}")
+                             f"「{pv}」")
             else:
                 last = r.get("last_run") or "从未"
                 lines.append(f"{mark} #{r['id']} 每天 {r['hhmm']} → {label}｜上次 {last}\n"
-                             f"    {pv}")
+                             f"「{pv}」")
         send_text(chat_id, "⏰ 定时任务（共 %d 条）\n\n%s\n\n"
                            "管理：/schedule off|on|del|edit <序号>" % (len(rows), "\n".join(lines)))
     elif sub in ("edit", "change"):
