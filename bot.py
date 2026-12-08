@@ -6378,6 +6378,24 @@ def handle_command(chat_id: str, text: str) -> None:
     elif cmd == "/skill":
         _skill_cmd(chat_id, arg)
     else:
+        # 未知斜杠命令：可能是分身的 skill 触发词（用户级 skill 的 /<name> 形态，
+        # 如 mstack 体系的 /m-mode——12-08 用户报障「群里显示 m-mode 不存在」的
+        # 根因：bot 把所有 / 开头都当自己的命令拦下了，没到分身）。查分身 skill
+        # 清单命中则原样透传——stdin 里的 slash 由 CLI 解释执行（/compact 同机制，
+        # 12-04 实证）。分身没装载该 skill 时 CLI 自己回 synthetic 错误，如实反馈。
+        if cmd.startswith("/"):
+            want = cmd[1:].lower()
+            skills = _available_skills(_lookup_session(chat_id) or "",
+                                       cwd=str(_chat_work_dir(chat_id)))
+            exact = [s for s in skills if s["name"].lower() == want]
+            pfx = [s for s in skills if s["name"].lower().startswith(want)]
+            matched = exact[0] if exact else (pfx[0] if len(pfx) == 1 else None)
+            if matched is not None:
+                run_task(chat_id, text)
+                send_text(chat_id, f"🧩 {cmd} 是分身的 skill（{matched['name']}）——"
+                                   "已转交分身执行。注：正在跑的老分身若启动早于该 skill"
+                                   "的安装时间会没装载它（/stop 或闲置回收后新进程生效）。")
+                return
         send_text(chat_id, f"未知命令 {cmd}，发送 /help 查看可用命令。")
 
 
