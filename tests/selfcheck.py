@@ -242,19 +242,22 @@ if got == WANTED_FUNCS:
     check("base 解析：非卷后缀不动", f_vb("调优任务（重要）") == ("调优任务（重要）", 1))
     check("base 解析：只有后缀不算", f_vb("（续 3）") == ("（续 3）", 1))
 
-    # _recovery_rows_to_resume：重启恢复只拉正在跑回合的（12-07 用户报障修复）
+    # _recovery_rows_to_resume：三档恢复判定（12-08 回归修正：in_turn=强恢复，
+    # 空闲+有任务卡=软恢复（回合闭合≠任务完成），空闲无任务=跳过）
     f_rr = ns["_recovery_rows_to_resume"]
     demo = [{"chat_id": "oc_a", "sid": "s1", "in_turn": True},
-            {"chat_id": "oc_b", "sid": "s2", "in_turn": False},
-            {"chat_id": "oc_c", "sid": "s3", "in_turn": False},
-            {"chat_id": "oc_d", "sid": "s4"},          # 旧快照无字段 → 按空闲跳过
-            {"chat_id": "", "sid": "s5", "in_turn": True},   # 残行不算
+            {"chat_id": "oc_b", "sid": "s2", "in_turn": False},   # 有任务 → 软
+            {"chat_id": "oc_c", "sid": "s3", "in_turn": False},   # 无任务 → 跳
+            {"chat_id": "oc_d", "sid": "s4"},                      # 旧快照无字段 → 跳
+            {"chat_id": "", "sid": "s5", "in_turn": True},         # 残行不算
             "垃圾行"]
-    resume, skipped = f_rr(demo)
-    check("只恢复 in_turn 的", [r["chat_id"] for r in resume] == ["oc_a"])
-    check("空闲计数=3（含无字段旧行）", skipped == 3)
-    check("空清单安全", f_rr([]) == ([], 0))
-    check("全空闲全跳", f_rr([{"chat_id": "c", "sid": "s", "in_turn": False}]) == ([], 1))
+    strong, soft, skipped = f_rr(demo, {"oc_b"})
+    check("强恢复=只看 in_turn", [r["chat_id"] for r in strong] == ["oc_a"])
+    check("软恢复=空闲但有任务卡", [r["chat_id"] for r in soft] == ["oc_b"])
+    check("跳过=空闲无任务（含无字段旧行）", skipped == 2)
+    check("空清单安全", f_rr([], set()) == ([], [], 0))
+    check("全空闲无任务全跳", f_rr([{"chat_id": "c", "sid": "s", "in_turn": False}], set())
+          == ([], [], 1))
 
 # ---------------- 汇总 ----------------
 print(f"\n{'=' * 46}\n{'全部通过' if not failures else '失败 ' + str(len(failures)) + ' 项: ' + '; '.join(failures)}")
