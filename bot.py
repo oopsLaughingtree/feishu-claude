@@ -5128,6 +5128,11 @@ RECOVERY_FILE = STATE_DIR / "recovering.json"
 _RECOVERY_PROMPT = ("[重启恢复] 机器人主进程刚完成重启，上一个分身进程在任务执行中"
                     "被中断。请检查上文你未完成的任务，从断点继续执行；若工作已"
                     "实质完成，直接汇报结果与结论。不要重复问用户，直接继续。]")
+_RECOVERY_SOFT_PROMPT = ("[恢复自检] 机器人主进程曾重启，你的分身进程被自动重新拉起，"
+                          "会话上下文完整。你名下有未完成的飞书任务：继续执行未完成"
+                          "的部分（按既定节奏用 update_task 汇报进展）；已实际完成的"
+                          "用 complete_task 收尾；确认没有可做的工作时，简单回一句"
+                          "「（恢复自检：无待办）」即可，不要展开长内容。]")
 
 
 def _save_recovery_slots() -> None:
@@ -5160,18 +5165,27 @@ def _save_recovery_slots() -> None:
         log(f"[重启恢复] 落盘失败（本次重启后需用户发消息触发续接）：{e!r}")
 
 
-def _recovery_rows_to_resume(rows: list) -> tuple:
-    """纯逻辑（可单测）：恢复清单 → (待拉起行, 跳过的空闲数)。
-    只恢复 in_turn=True 的——快照时正在跑回合的会话才有"被中断的工作"；
-    in_turn=False ⇔ 上个回合已闭合（result 已交付）⇔ 没有未完成的当轮工作，
-    拉起它们只会烧一次自查回合、打扰群聊（12-07 用户报障："很多不在工作中的
-    会话也被唤醒了"）。崩溃快照的 10s 窗口边界语义不变（注释见调用方）。"""
-    resume = [r for r in rows
-              if isinstance(r, dict) and r.get("chat_id") and r.get("sid")
-              and r.get("in_turn")]
-    skipped = len([r for r in rows if isinstance(r, dict)
-                   and r.get("chat_id") and r.get("sid") and not r.get("in_turn")])
-    return resume, skipped
+def _recovery_rows_to_resume(rows: list, todo_chats: set) -> tuple:
+    """纯逻辑（可单测）：恢复清单 → (强恢复行, 软恢复行, 跳过数)。
+    三档判定（12-08 回归修正）：
+    ·强=快照时 in_turn（回合进行中被中断）→ 断点续跑+群通知；
+    ·软=空闲但该聊天有未完成任务卡（todo）→ 轻提示拉起（无通知）——回合闭合
+      ≠任务完成：跨回合挂起的任务（/task 布置、定时监控等）靠任务卡锚定，
+      12-07 只按 in_turn 筛把这档误杀，恰好复活了 12-01 要消灭的
+      「重启后中断会话静默等用户发消息」旧语义（12-08 用户报障实锤）；
+    ·跳=空闲且无任务（纯聊天会话跑完了）——12-07 报障的"不工作中的被唤醒"。
+    todo_chats 由调用方按登记表现算（快照不含任务状态）。"""
+    strong, soft, skipped = [], [], 0
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("chat_id") or not r.get("sid"):
+            continue
+        if r.get("in_turn"):
+            strong.append(r)
+        elif r.get("chat_id") in todo_chats:
+            soft.append(r)
+        else:
+            skipped += 1
+    return strong, soft, skipped
 
 
 def _recover_interrupted_sessions() -> None:
@@ -5196,19 +5210,23 @@ def _recover_interrupted_sessions() -> None:
         pass
     if not isinstance(rows, list) or not rows:
         return
-    # 只拉起快照时正在跑回合的（in_turn=True）；空闲驻留的跳过——它们没有
-    # 未完成的当轮工作，唤醒只是打扰（12-07 用户报障）。10s 崩溃快照的边界
-    # 语义不变：快照 True 实际已收尾 → 多恢复一次自查（无害）；快照 False 后
-    # 10s 内新回合开始且进程死 → 漏恢复（旧版同样漏 10s 内新起会话，非新增风险）
-    rows, n_idle = _recovery_rows_to_resume(rows)
-    if n_idle:
-        log(f"[重启恢复] 跳过 {n_idle} 个空闲驻留分身（回合已闭合，无中断工作）")
-    if not rows:
-        if n_idle:
-            log("[重启恢复] 无正在运行的会话需要恢复")
-        return
-    log(f"[重启恢复] 发现 {len(rows)} 个中断会话，逐个拉起（间隔 1.5s）")
+    # 三档判定（12-08 回归修正）：强=快照时 in_turn；软=空闲但有未完成任务卡
+    # （回合闭合≠任务完成——跨回合挂起的工作靠任务卡锚定）；跳=空闲无任务。
+    # 只对快照里的聊天现查任务状态（todo=未完成的飞书任务卡）
+    todo_chats = set()
     for row in rows:
+        chat = row.get("chat_id") if isinstance(row, dict) else None
+        if chat and any((r.get("status") or "todo") != "done"
+                        for r in _agent_task_rows(chat)):
+            todo_chats.add(chat)
+    strong, soft, skipped = _recovery_rows_to_resume(rows, todo_chats)
+    if skipped:
+        log(f"[重启恢复] 跳过 {skipped} 个空闲且无任务的驻留分身（聊天会话已收尾）")
+    if not strong and not soft:
+        return
+    log(f"[重启恢复] 中断会话 {len(strong)} 个（拉起续跑）+ 任务挂起 {len(soft)} 个"
+        f"（软恢复自查），逐个拉起（间隔 1.5s）")
+    for row in strong + soft:
         chat = row.get("chat_id")
         sid = row.get("sid")
         # 绑定仍在才恢复（/new /exit 之类让位动作发生在落盘前的场景已被排除；
@@ -5216,16 +5234,19 @@ def _recover_interrupted_sessions() -> None:
         if not _lookup_session(chat):
             log(f"[重启恢复] chat={chat[-6:]} 绑定已不在（跳过）")
             continue
-        log(f"[重启恢复] chat={chat[-6:]} 会话 {sid[:8]}… 拉起")
+        prompt = _RECOVERY_PROMPT if row.get("in_turn") else _RECOVERY_SOFT_PROMPT
+        log(f"[重启恢复] chat={chat[-6:]} 会话 {sid[:8]}… "
+            f"{'拉起（断点续跑）' if row.get('in_turn') else '软恢复（任务自查）'}")
         threading.Thread(target=run_task, daemon=True,
-                         args=(chat, _RECOVERY_PROMPT)).start()
+                         args=(chat, prompt)).start()
         time.sleep(1.5)
-        try:
-            send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
-                            "已自动续接上下文并让 Claude 从断点继续——"
-                            "进度会随后续消息转发，无需重新交代任务。")
-        except Exception:
-            pass
+        if row.get("in_turn"):
+            try:
+                send_text(chat, "🔁 机器人已完成重启：本会话在重启时被中断，"
+                                "已自动续接上下文并让 Claude 从断点继续——"
+                                "进度会随后续消息转发，无需重新交代任务。")
+            except Exception:
+                pass
 
 
 def _recovery_loop() -> None:
