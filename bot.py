@@ -494,7 +494,8 @@ def _agent_name(chat_id: str) -> str:
 
 CHAT_NAMES_FILE = STATE_DIR / "chat_names.json"
 _chat_names_lock = threading.Lock()
-_chat_names: dict = {}   # chat_id -> 群名（首次查询后缓存；单聊/查询失败无缓存条目）
+_chat_names: dict = {}   # chat_id -> 群名（带 TTL 缓存；单聊/查询失败无缓存条目）
+_chat_names_ts: dict = {}   # chat_id -> 上次成功刷新时刻（TTL 判定用）
 
 if CHAT_NAMES_FILE.exists():
     try:
@@ -502,23 +503,38 @@ if CHAT_NAMES_FILE.exists():
     except (OSError, json.JSONDecodeError):
         _chat_names = {}
 
+_CHAT_NAME_TTL = 3600   # 群名缓存有效期（秒）：群名会改（12-09 用户报障：改群名后
+                        # 任务标题/roster/msg 目标仍是老名），1 小时后现查刷新
+
 
 def _chat_name(chat_id: str) -> str:
     """群聊显示名（任务来源标识用，11-24：用户要任务归属具体到群聊）。
-    im.v1.chat.get 查询 + 磁盘缓存（群名不常变）；单聊拿不到名字、API 失败
-    都静默退 ""——调用方退回会话标签。"""
+    im.v1.chat.get 查询 + 磁盘缓存（TTL 1 小时：改群名后新任务标题、/msg 目标
+    清单、roster 显示都会跟上）；单聊拿不到名字、API 失败都静默退缓存旧名或
+    ""——调用方退回会话标签。"""
+    now = time.time()
     with _chat_names_lock:
         if chat_id in _chat_names:
-            return _chat_names[chat_id]
+            if now - _chat_names_ts.get(chat_id, 0) < _CHAT_NAME_TTL:
+                return _chat_names[chat_id]   # 缓存新鲜
     try:
         req = GetChatRequest.builder().chat_id(chat_id).build()
         resp = api.im.v1.chat.get(req)
         name = (resp.data.name if resp.success() and resp.data else "") or ""
     except Exception:
-        return ""
+        name = ""
+    if not name:
+        # 查询失败（异常/业务失败/单聊无名）：退旧缓存（聊胜于无——顺手把时间戳
+        # 续上，避免失败期每条消息都打一次 API）
+        with _chat_names_lock:
+            old = _chat_names.get(chat_id, "")
+            if old:
+                _chat_names_ts[chat_id] = now
+            return old
     with _chat_names_lock:
         if name:
             _chat_names[chat_id] = name
+            _chat_names_ts[chat_id] = now
             try:
                 CHAT_NAMES_FILE.write_text(
                     json.dumps(_chat_names, ensure_ascii=False), "utf-8")

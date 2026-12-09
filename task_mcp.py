@@ -128,8 +128,18 @@ def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
 
 
 def _reg_summary_prefix(chat_id: str) -> str:
-    """标题前缀（来源标识，create_task 同口径：群名 > 会话标签 > 兜底）。"""
-    chat_name = os.environ.get("FEISHU_CHAT_NAME", "").strip()
+    """标题前缀（来源标识，create_task 同口径：群名 > 会话标签 > 兜底）。
+    群名现查 bot 落盘的缓存 data/chat_names.json（bot 侧带 TTL 刷新，12-09
+    修复：改群名后新任务标题跟上，不再用 spawn 时的环境变量快照）；文件读不到
+    （bot 未写过/单聊）退环境变量快照。"""
+    chat_name = ""
+    try:
+        d = json.loads((BASE_DIR / "data" / "chat_names.json").read_text("utf-8"))
+        chat_name = str(d.get(chat_id) or "").strip()
+    except (OSError, json.JSONDecodeError):
+        pass
+    if not chat_name:
+        chat_name = os.environ.get("FEISHU_CHAT_NAME", "").strip()
     label = os.environ.get("FEISHU_CHAT_LABEL", "").strip()
     origin = chat_name or label.strip("[]") or "飞书机器人会话"
     return f"[{origin}] "
@@ -257,12 +267,12 @@ def tool_create_task(args: dict, chat_id: str = None) -> dict:
     if not summary:
         return {"error": "summary 不能为空（一句话任务名）"}
     chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
-    # 来源标识（11-24 用户定调「来源具体到群聊」）：群聊名优先（bot 注入
-    # FEISHU_CHAT_NAME，im.v1.chat.get 实测通），单聊/查询失败退回会话标签。
+    # 来源标识（11-24 用户定调「来源具体到群聊」；12-09 修群名陈旧）：群名现查
+    # bot 落盘缓存（chat_names.json，bot 侧带 TTL 刷新——改群名后新任务标题跟上，
+    # 不再用 spawn 时的环境变量快照），读不到退环境变量快照，再退会话标签。
     # 标题带群名=任务中心列表一眼认群；描述首行带「群名｜项目·会话」双定位。
-    chat_name = os.environ.get("FEISHU_CHAT_NAME", "").strip()
+    origin_tag = _reg_summary_prefix(chat_id).strip("[]")
     label = os.environ.get("FEISHU_CHAT_LABEL", "").strip()
-    origin_tag = chat_name or label.strip("[]") or "飞书机器人会话"
     full_summary = f"[{origin_tag}] {summary}"
     cfg = _cfg()
     uid = (cfg.get("ALLOWED_USERS", "").split(",")[0] or "").strip()
