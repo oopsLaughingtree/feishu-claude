@@ -6456,8 +6456,18 @@ def on_message(event: P2ImMessageReceiveV1) -> None:
 
         # 群聊：默认需 @机器人（白名单负责拦截外人）；/listen 开启的群免 @ 全量接收
         if _chat_types.get(chat_id) != msg.chat_type:   # 类型只在变化时落盘（低频）
+            first_seen_chat = _chat_types.get(chat_id) is None   # 本聊天首条消息
             _chat_types[chat_id] = msg.chat_type
             save_chat_types()
+            if first_seen_chat and chat_id not in _quiet:
+                # 新聊天默认 quiet（12-09 用户需求：创建群聊默认进入静默模式）。
+                # 只对新群生效——存量聊天的开关状态不动（尊重已有偏好）。
+                # 关闭随时 /unquiet；发送侧的首次回复带一行说明（省一条主动通知）。
+                _quiet.add(chat_id)
+                save_quiet()
+                threading.Thread(target=send_text, args=(chat_id,
+                    "🔕 新聊天默认开启静默模式：过程性输出不刷屏，只推状态卡、"
+                    "最终结果与权限确认（/unquiet 切回实时转发）。"), daemon=True).start()
 
         # 两人群（你+bot）自动免 @ 直连（12-08 用户需求：建群只有我和 bot 就默认
         # listen）。判定一次即缓存——含"非两人群"也缓存，避免每条消息查 API；
