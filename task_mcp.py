@@ -21,6 +21,7 @@
   FEISHU_CHAT_LABEL 聊天显示名（任务标题前缀，如 [msagent·8095050d]）
 """
 import json
+import re
 import os
 import sys
 import time
@@ -59,6 +60,21 @@ def _vol_title(base: str, vol: int) -> str:
     return base if vol <= 1 else f"{base}（续 {vol}）"
 
 
+def _same_volume_count(chat_id: str, base: str) -> int:
+    """登记表里同 base 的历史卷数（卷号兜底用）。标题匹配剥「[群名] 」前缀与
+    「（续 N）」后缀——两代标题形态（12-09 前的带前缀卷标题）都能对上。"""
+    n = 0
+    for r in _reg_load(chat_id):
+        if r.get("volume_of") == base:
+            n += 1
+            continue
+        s = (r.get("summary") or "")
+        s = re.sub(r"^\[[^\]]+\]\s*", "", s).rstrip("（续 0123456789）")
+        if s == base:
+            n += 1
+    return n
+
+
 def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
     """收卷：旧任务置完成+标注续接去向 → 开新卷（描述首行标注接续来源，
     本条进展直接写进新卷）→ 登记表换代。返回新卷 guid。
@@ -69,26 +85,35 @@ def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
     chat_id = os.environ.get("FEISHU_CHAT_ID", "")
     # 卷号：当前任务的卷号与登记表同 base 卷数取大（登记表部分丢失时靠标题后缀兜底）
     base, cur_vol = _vol_base(summary)
-    same = sum(1 for r in _reg_load(chat_id)
-               if r.get("volume_of") == base
-               or (r.get("summary") or "").rstrip("（续 0123456789）") == base)
-    vol = max(cur_vol, same)
+    # base 剥群名前缀（12-10 修标题双层前缀污染：分卷由收卷触发而非 create，传入
+    # 的 summary 已带「[群名]」前缀——不剥会逐卷嵌套「[群名] [群名]…」且 head 的
+    # 「来源：{群名}｜{base}」拼出双层前缀+残缺括号。剥完在新标题统一加一层。）
+    m = re.match(r"^\[[^\]]+\]\s*", base)
+    if m:
+        base = base[m.end():]
+    vol = max(cur_vol, _same_volume_count(chat_id, base))
     new_title = _vol_title(base, vol + 1)
-    # 1) 旧卷收尾：标注续接去向 + 置完成（用户定调：原任务关掉）
+    # 1) 旧卷收尾：标注续接去向 + 置完成（用户定调：原任务关掉）。已完成的卷
+    # 只补标注不再重写 completed_at（12-10：在 done 卷上反复收卷曾把登记表撑到 29 个 todo）
+    old_is_done = any(r.get("guid") == old_guid
+                      and (r.get("status") or "todo") == "done"
+                      for r in _reg_load(chat_id))
     try:
         old_desc = (getattr(_get_task(old_guid), "description", "") or "").strip()
         note = (f"[{_now_tag()}] ✅ 本卷已写满（飞书描述上限），"
                 f"已续接 → 「{new_title}」")
         if note not in old_desc:
-            _patch_task(old_guid, ["description", "completed_at"],
-                        description=(old_desc + "\n\n" + note).strip(),
-                        completed_at=int(time.time() * 1000))
+            fields = ["description"] + ([] if old_is_done else ["completed_at"])
+            kw = {"description": (old_desc + "\n\n" + note).strip()}
+            if not old_is_done:
+                kw["completed_at"] = int(time.time() * 1000)
+            _patch_task(old_guid, fields, **kw)
     except Exception:
         pass   # 收尾标注失败不阻塞开卷（登记表与提示仍会指明去向）
     # 2) 开新卷：描述首行标注接续来源 + 本条进展；挂清单，指派用户（create 同口径）
     cfg = _cfg()
     uid = (cfg.get("ALLOWED_USERS", "").split(",")[0] or "").strip()
-    origin = _reg_summary_prefix(chat_id).strip("[]")
+    origin = _reg_summary_prefix(chat_id).strip().strip("[]").strip()
     head = (f"来源：{origin}｜{base}（第 {vol} 卷已写满收卷）\n\n"
             f"接续：本任务是「{base}」的第 {vol + 1} 卷，前卷的完整进展时间线"
             f"在任务中心搜索「{base}」可见。")
@@ -326,6 +351,18 @@ def tool_update_task(args: dict, chat_id: str = None) -> dict:
     guid, summary = _resolve_guid(args, chat_id)
     if not guid:
         return {"error": summary}
+    # 已完成卷防御（12-10 修复 29 卷失控根因）：分身常显式带旧 guid 更新已
+    # complete 的卷——旧卷描述已到上限，旧逻辑触发「在已完成卷上再收卷」，
+    # 登记表 todo 越积越多（并行化方案群实锤 29 卷）。正确行为：已完成的卷
+    # 不再写入；改定位当前活动卷（登记表最新 todo）继续；没有活动卷才报错。
+    rows = _reg_load(chat_id or os.environ.get("FEISHU_CHAT_ID", ""))
+    if any(r.get("guid") == guid and (r.get("status") or "todo") == "done" for r in rows):
+        active = next((r for r in reversed(rows)
+                       if (r.get("status") or "todo") != "done" and r.get("guid")), None)
+        if active is None:
+            return {"error": f"任务 {guid[:8]} 已完成，且本会话没有进行中的任务——"
+                             f"新工作请 create_task 新建"}
+        guid, summary = active["guid"], active["summary"]
     progress = _clip_progress(progress)
     entry = f"[{_now_tag()}] 进展：{progress}"
     try:
@@ -358,6 +395,12 @@ def tool_complete_task(args: dict, chat_id: str = None) -> dict:
     result = (args.get("result") or "").strip()
     result = _clip_progress(result)
     chat_id = chat_id or os.environ.get("FEISHU_CHAT_ID", "")
+    # 幂等防御（12-10）：已完成的卷再次 complete 直接幂等返回——分身带旧 guid
+    # 重复收尾时不再 patch（旧逻辑会在已 done 的卷上又追加完成行/重写 completed_at）
+    rows = _reg_load(chat_id)
+    if any(r.get("guid") == guid and (r.get("status") or "todo") == "done" for r in rows):
+        return {"ok": True, "task_guid": guid, "already_done": True,
+                "note": f"任务 {guid[:8]} 已是完成状态（幂等跳过）"}
     try:
         t = _get_task(guid)
         desc = (getattr(t, "description", "") or "").strip()
