@@ -154,6 +154,23 @@ HANDOFF_FILE = STATE / "handoff_requests.json"
 ROUTE_FILE = STATE / "desktop_route.json"
 
 
+def _cred_for(chat_id: str, env: dict) -> tuple:
+    """多 bot 身份路由（12-11）：读 bot 落盘的 chat_bots.json，聊天归属哪个
+    bot 就用谁的凭据发通知；未登记/键缺失回退默认凭据。"""
+    try:
+        m = json.loads((STATE / "chat_bots.json").read_text("utf-8"))
+        name = str(m.get(chat_id) or "").strip()
+    except Exception:
+        name = ""
+    if name:
+        key = name.upper().replace("-", "_")
+        aid = env.get(f"FEISHU_BOT_{key}_APP_ID", "")
+        sec = env.get(f"FEISHU_BOT_{key}_APP_SECRET", "")
+        if aid and sec:
+            return aid, sec
+    return env.get("FEISHU_APP_ID", ""), env.get("FEISHU_APP_SECRET", "")
+
+
 def _read_state(path: Path, default) -> dict:
     """读状态 JSON：新位置优先，没有回退老位置（根目录）。都读不到返回 default。"""
     try:
@@ -319,7 +336,10 @@ def main() -> int:
         else:
             text += f"\n\n{where}会话 {sid[:8]}…\n/takeover {sid}  ← 在飞书接管该会话"
 
-    _send(app_id, app_secret, chat_id, text)
+    # 多 bot（12-11）：按聊天归属 bot 选发送身份（bot 侧落盘的 chat_bots.json）。
+    # 未登记/凭据缺失回退默认凭据——单 bot 部署行为不变。
+    cred = _cred_for(chat_id, env)
+    _send(cred[0], cred[1], chat_id, text)
     return 0  # 永远成功，不打断桌面会话
 
 

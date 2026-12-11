@@ -97,8 +97,54 @@ def _migrate_state_files() -> None:
 _migrate_state_files()
 
 # ---------------- 配置（均可在 .env 覆盖） ----------------
-APP_ID = os.environ["FEISHU_APP_ID"]
-APP_SECRET = os.environ["FEISHU_APP_SECRET"]
+# 多 bot（12-11，docs/multi-bot-design.md）：FEISHU_BOTS=main,aux 名单式多应用
+# 并存——每个 bot 各自 APP_ID/APP_SECRET（FEISHU_BOT_<NAME>_* 键），单进程单 loop
+# 跑全部 WS。不配 FEISHU_BOTS 回退现有 FEISHU_APP_ID 单 bot，行为零变化。
+def _parse_bots() -> list:
+    """解析 bot 名单与凭据。返回 [{"name","app_id","app_secret"}]。
+    - 无 FEISHU_BOTS：单 bot 回退（FEISHU_APP_ID/FEISHU_APP_SECRET，name="main"）；
+    - 有 FEISHU_BOTS：逐名读 FEISHU_BOT_<NAME>_APP_ID/_APP_SECRET（大写化），
+      缺凭据的 bot 报错跳过（不拖垮其他 bot；全缺则 sys.exit）。"""
+    names_raw = (os.environ.get("FEISHU_BOTS") or "").strip()
+    if not names_raw:
+        return [{"name": "main",
+                 "app_id": os.environ.get("FEISHU_APP_ID", ""),
+                 "app_secret": os.environ.get("FEISHU_APP_SECRET", "")}]
+    default_id = os.environ.get("FEISHU_APP_ID", "")     # 单 bot 凭据只回退给名单第一个
+    default_sec = os.environ.get("FEISHU_APP_SECRET", "")
+    bots, missing = [], []
+    seen = set()
+    for idx, raw in enumerate(names_raw.split(",")):
+        name = raw.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        key = name.upper().replace("-", "_")
+        # 第一个 bot 允许回退无名键（FEISHU_BOTS=main 与旧部署同键共存）；
+        # 其后的 bot 必须有自己的带名键——否则两个 bot 会拿到同一份凭据
+        # （同一应用两条 WS 连接=消息随机分发，比失败更糟）
+        fallback_id = default_id if idx == 0 else ""
+        fallback_sec = default_sec if idx == 0 else ""
+        app_id = os.environ.get(f"FEISHU_BOT_{key}_APP_ID", "") or fallback_id
+        app_secret = os.environ.get(f"FEISHU_BOT_{key}_APP_SECRET", "") or fallback_sec
+        if app_id and app_secret:
+            bots.append({"name": name, "app_id": app_id, "app_secret": app_secret})
+        else:
+            missing.append(f"FEISHU_BOT_{key}_APP_ID/_APP_SECRET")
+    if missing:
+        # log() 定义在后面（997 行区）——配置解析先于它执行，直接打印
+        print(f"[多 bot 配置] 以下 bot 缺凭据，已跳过：{'；'.join(missing)}")
+    return bots
+
+
+_BOT_DEFS = _parse_bots()
+if not _BOT_DEFS:
+    sys.exit("❌ 未找到任何 bot 凭据：请配置 FEISHU_APP_ID/FEISHU_APP_SECRET"
+             "（单 bot）或 FEISHU_BOTS + FEISHU_BOT_<NAME>_*（多 bot）")
+# 兼容层：既有代码引用 APP_ID/APP_SECRET（boot 横幅、per-bot fallback 默认值）——
+# 单 bot 模式与今天完全一致；多 bot 模式指向名单第一个（默认 bot）。
+APP_ID = _BOT_DEFS[0]["app_id"]
+APP_SECRET = _BOT_DEFS[0]["app_secret"]
 
 WORK_DIR = Path(os.environ.get("WORK_DIR", str(BASE_DIR))).resolve()  # Claude 的工作目录
 ALLOWED_USERS = {u.strip() for u in os.environ.get("ALLOWED_USERS", "").split(",") if u.strip()}
@@ -250,12 +296,30 @@ HELP_MD = """**🧩 会话管理**
 # 用于发消息的 API 客户端（与收消息的 WebSocket 客户端相互独立）
 # timeout=5（SDK 默认 30s，11-07 状态卡实测 ReadTimeout 一挂 30 秒，帧循环整体
 # 冻结——发消息有 _post_message 的 3 次重试兜底，快速失败更快重试/降级）
-api = lark.Client.builder() \
-    .app_id(APP_ID) \
-    .app_secret(APP_SECRET) \
-    .log_level(lark.LogLevel.WARNING) \
-    .timeout(5) \
-    .build()
+def _build_api(app_id: str, app_secret: str):
+    return lark.Client.builder() \
+        .app_id(app_id) \
+        .app_secret(app_secret) \
+        .log_level(lark.LogLevel.WARNING) \
+        .timeout(5) \
+        .build()
+
+
+# 多 bot（12-11）：每 bot 一个 API 客户端（发送身份）。api 单例保留=默认 bot
+# 客户端（单 bot 模式唯一实例；打桩/既有引用零迁移）。
+api = _build_api(APP_ID, APP_SECRET)
+_BOTS: dict = {}   # name -> {"api": Client, "ws": ws.Client, "open_id": str}
+                   # ws/open_id 在 main() 里填（open_id 经 bot/v3/info 拉）
+
+
+def _api_for(chat_id: str):
+    """按聊天选发送身份：路由表命中且归属 bot 有效用它的客户端；未登记/
+    归属失效（配置改名）/单 bot 回退默认 bot 客户端。"""
+    if len(_BOTS) <= 1:
+        return api
+    name = _chat_bot_of(chat_id)   # 归属失效自动回退默认（_chat_bot_of 兜底）
+    bot = _BOTS.get(name)
+    return bot["api"] if bot else api
 
 # ---------------- 会话持久化（chat_id -> {session_id, work_dir, updated}） ----------------
 _sessions_lock = threading.Lock()
@@ -328,6 +392,37 @@ if LISTEN_FILE.exists():
         _listen = set(json.loads(LISTEN_FILE.read_text("utf-8")))
     except Exception:
         _listen = set()
+
+# ---------------- chat → bot 路由表（12-11 多 bot：聊天归属哪个 bot 应用） ----------------
+# 首见聊天时登记（消息来自哪个 bot 的 WS 就归谁）+ 落盘重启保持；@ 提及改归属
+# （群里换 @ 对象=换管家，见 on_message）。单 bot 模式恒空表，_api_for 回退默认。
+CHAT_BOTS_FILE = STATE_DIR / "chat_bots.json"
+_chat_bots_lock = threading.Lock()
+_chat_bots: dict = {}   # chat_id -> bot name
+try:
+    _loaded = json.loads(CHAT_BOTS_FILE.read_text("utf-8"))
+    if isinstance(_loaded, dict):
+        _chat_bots = {str(k): str(v) for k, v in _loaded.items()}
+except Exception:
+    pass
+
+
+def save_chat_bots() -> None:
+    with _chat_bots_lock:
+        try:
+            CHAT_BOTS_FILE.write_text(
+                json.dumps(_chat_bots, ensure_ascii=False, indent=1), "utf-8")
+        except OSError:
+            pass
+
+
+def _chat_bot_of(chat_id: str) -> str:
+    """聊天归属的 bot 名（未登记回退默认 bot 名）。"""
+    with _chat_bots_lock:
+        name = _chat_bots.get(chat_id)
+    return name if name in _BOTS else (_BOT_DEFS[0]["name"] if _BOT_DEFS else "main")
+
+
 _chat_types: dict = {}   # chat_id -> "p2p"/"group"（on_message 记录，命令处理时用）
 # 落盘（data/chat_types.json）：重启后启动通知仍需知道哪些聊天是私聊——
 # 只发私聊不发群（11-07 用户要求：重启完成通知别打扰群聊）
@@ -373,7 +468,7 @@ def _maybe_auto_listen(chat_id: str) -> bool:
             return False
     try:
         req = GetChatRequest.builder().chat_id(chat_id).build()
-        resp = api.im.v1.chat.get(req)
+        resp = _api_for(chat_id).im.v1.chat.get(req)
         if not (resp and resp.success() and resp.data):
             return False   # 查询失败（业务/网络）本次跳过不缓存，下次消息再试
         duo = int(getattr(resp.data, "member_count", 0) or 0) == 2
@@ -519,7 +614,7 @@ def _chat_name(chat_id: str) -> str:
                 return _chat_names[chat_id]   # 缓存新鲜
     try:
         req = GetChatRequest.builder().chat_id(chat_id).build()
-        resp = api.im.v1.chat.get(req)
+        resp = _api_for(chat_id).im.v1.chat.get(req)
         name = (resp.data.name if resp.success() and resp.data else "") or ""
     except Exception:
         name = ""
@@ -576,7 +671,7 @@ def _chat_announcement_text(chat_id: str) -> str:
         # 最多再生效一条消息，下一条就是新的）
         if c.get("text") and now - c.get("ts", 0) < _ANNOUNCE_TTL:
             return c["text"]
-        resp = api.docx.v1.chat_announcement.get(
+        resp = _api_for(chat_id).docx.v1.chat_announcement.get(
             GetChatAnnouncementRequest.builder().chat_id(chat_id).build())
         if not (resp.success() and resp.data):
             return c.get("text") or ""
@@ -586,7 +681,7 @@ def _chat_announcement_text(chat_id: str) -> str:
             with _announce_lock:
                 _announce_cache[chat_id] = {"revision": rev, "text": c["text"], "ts": now}
             return c["text"]
-        resp2 = api.docx.v1.chat_announcement_block.list(
+        resp2 = _api_for(chat_id).docx.v1.chat_announcement_block.list(
             ListChatAnnouncementBlockRequest.builder().chat_id(chat_id).page_size(500).build())
         if not (resp2.success() and resp2.data):
             return c.get("text") or ""
@@ -1037,7 +1132,7 @@ def _post_message(chat_id: str, msg_type: str, content: str):
                 .build()
             ).build()
         try:
-            resp = api.im.v1.message.create(req)
+            resp = _api_for(chat_id).im.v1.message.create(req)
             if resp.success():
                 return True, (resp.data.message_id if resp.data else None), ""
             return False, None, f"code={resp.code} msg={resp.msg}"
@@ -1077,7 +1172,7 @@ def send_file(chat_id: str, path: Path) -> bool:
                 CreateFileRequestBody.builder()
                 .file_type(ftype).file_name(path.name).file(f)
                 .build()).build()
-            resp = api.im.v1.file.create(req)
+            resp = _api_for(chat_id).im.v1.file.create(req)
     except Exception as e:
         # 上传走独立端点（不走 _post_message 的重试），连接类抖动让用户重发即可
         send_text(chat_id, f"❌ 文件上传失败：{e!r}")
@@ -1154,13 +1249,14 @@ def _info_card(title: str, md: str, template: str = "blue") -> dict:
             "body": {"elements": [{"tag": "markdown", "content": _md_tables_need_blank(md)}]}}
 
 
-def _delete_message(msg_id: str) -> None:
+def _delete_message(chat_id: str, msg_id: str) -> None:
     """删一条机器人消息（监控静默回合的流式卡收尾用）。失败静默——
-    删不掉的卡片内容只是"[NO-CHANGE]"占位，留着无害。"""
+    删不掉的卡片内容只是"[NO-CHANGE]"占位，留着无害。chat_id 用于多 bot
+    发送身份路由（12-11）。"""
     if not msg_id:
         return
     try:
-        api.im.v1.message.delete(
+        _api_for(chat_id).im.v1.message.delete(
             DeleteMessageRequest.builder().message_id(msg_id).build())
     except Exception:
         pass
@@ -1201,7 +1297,7 @@ class _LiveReply:
                                                   ensure_ascii=False))
                               .build()) \
                 .build()
-            resp = api.im.v1.message.patch(req)
+            resp = _api_for(self.chat_id).im.v1.message.patch(req)
             if not resp.success():
                 log(f"[流式卡片更新失败] code={resp.code} msg={resp.msg}")
                 self.ok = False
@@ -1311,12 +1407,13 @@ _choices_lock = threading.Lock()
 _choices: dict = {}   # chat_id -> {"id","event","answer","tag","labels"}
 
 
-def _freeze_choice_card(msg_id, card: dict, answer) -> None:
+def _freeze_choice_card(chat_id: str, msg_id, card: dict, answer) -> None:
     """用户已答复（点按钮/回文字/超时/取消）：把卡片更新成定格状态。
 
     在选项上直接体现：选中项变主色并标（已选择），其余按钮置灰不可点；
     文字/超时/取消则在卡片尾部附一行说明。patch 失败重试兜底（共 3 次，
     间隔 1 秒，覆盖瞬态失败/频控），全部失败只打日志不影响流程。
+    chat_id 用于多 bot 发送身份路由（12-11）。
     """
     if not msg_id:
         return
@@ -1350,7 +1447,7 @@ def _freeze_choice_card(msg_id, card: dict, answer) -> None:
         .build()
     for attempt in range(3):
         try:
-            resp = api.im.v1.message.patch(req)
+            resp = _api_for(chat_id).im.v1.message.patch(req)
             if resp.success():
                 return
             log(f"[卡片定格失败] 第{attempt + 1}/3次 msg_id={msg_id} "
@@ -1410,7 +1507,7 @@ def _ask_choice(chat_id: str, title: str, body_md: str, options: list,
     answer = entry["answer"] if entry["answer"] is not None else ("timeout", None)
     log(f"[决策] ask={req_id[-8:]} kind={answer[0]} val={str(answer[1])[:40]} "
         f"→ 定格卡片 msg_id={msg_id}")
-    _freeze_choice_card(msg_id, card, answer)
+    _freeze_choice_card(chat_id, msg_id, card, answer)
     return answer
 
 
@@ -2308,7 +2405,7 @@ def _patch_progress(slot: dict, title: str, md: str) -> bool:
                           .content(json.dumps(_progress_card(title, md), ensure_ascii=False))
                           .build()) \
             .build()
-        resp = api.im.v1.message.patch(req)
+        resp = _api_for(slot["chat_id"]).im.v1.message.patch(req)
         if resp.success():
             ok = True
         elif not slot.get("p_err"):
@@ -2724,7 +2821,7 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                             # 轨迹也不记（11-27 前置了这段：内部协议词 [NO-CHANGE]
                             # 曾泄漏进状态卡轨迹，用户看到 💬 [NO-CHANGE] 一脸懵）
                             if live is not None:
-                                _delete_message(live.msg_id)
+                                _delete_message(chat_id, live.msg_id)
                                 live = None
                             last_sent = final
                             slot.pop("p_milestone_pending", None)
@@ -3467,7 +3564,7 @@ def _observe_loop(chat_id: str, sid: str, stop: threading.Event) -> None:
                     .request_body(PatchMessageRequestBody.builder()
                                   .content(json.dumps(card, ensure_ascii=False))
                                   .build()).build()
-                resp = api.im.v1.message.patch(req)
+                resp = _api_for(chat_id).im.v1.message.patch(req)
                 if resp.success():
                     return
                 log(f"[观察卡片更新失败] code={resp.code} msg={resp.msg}")
@@ -3970,7 +4067,7 @@ def _hud_rebuild(chat_id: str) -> None:
         if not mid:
             return
         try:
-            api.im.v1.pin.create(
+            _api_for(chat_id).im.v1.pin.create(
                 CreatePinRequest.builder().request_body(
                     CreatePinRequestBody.builder().message_id(mid).build()).build())
         except Exception as e:
@@ -4002,7 +4099,7 @@ def _hud_patch(chat_id: str) -> None:
                                               ensure_ascii=False))
                            .build()) \
             .build()
-        resp = api.im.v1.message.patch(req)
+        resp = _api_for(chat_id).im.v1.message.patch(req)
         if resp.success():
             if _hud_fail.get(chat_id):
                 log("[HUD] 已自动续上（刷新恢复）")
@@ -4492,7 +4589,7 @@ def _ingest_file_worker(chat_id: str, mid: str, fkey: str, rtype: str,
     """文件下载→分流抽取→转 Claude（工作线程，慢下载不阻塞 WS 事件泵）。"""
     try:
         try:
-            resp = api.im.v1.message_resource.get(
+            resp = _api_for(chat_id).im.v1.message_resource.get(
                 GetMessageResourceRequest.builder()
                 .message_id(mid).file_key(fkey).type(rtype).build())
         except Exception as e:
@@ -6194,9 +6291,9 @@ def handle_command(chat_id: str, text: str) -> None:
                 # 撤 pin + 删卡（聊天区不留尸体）；API 失败也当关了——状态已清，
                 # 下次 /hud on 重新发新卡，不依赖这条旧消息
                 try:
-                    api.im.v1.pin.delete(
+                    _api_for(chat_id).im.v1.pin.delete(
                         DeletePinRequest.builder().message_id(mid).build())
-                    api.im.v1.message.delete(
+                    _api_for(chat_id).im.v1.message.delete(
                         DeleteMessageRequest.builder().message_id(mid).build())
                 except Exception as e:
                     log(f"[HUD关闭清理异常] {e!r}")
@@ -6403,145 +6500,194 @@ def handle_command(chat_id: str, text: str) -> None:
 
 
 # ---------------- 消息入口 ----------------
-def on_message(event: P2ImMessageReceiveV1) -> None:
-    """WebSocket 事件回调：只做快速解析与分发，重活交给工作线程（避免阻塞事件循环）。"""
-    try:
-        _ws_ev["last"] = time.time()   # 收到推送即视为 WS 活着（半开聋检测的反例）
-        data = event.event
-        msg = data.message
-        if msg is None:
-            return
-        chat_id = msg.chat_id
-        if msg.message_type not in ("text", "post", "file", "image", "merge_forward",
-                                    "interactive", "todo", "share_chat", "share_group"):
-            # 拒收前留全量实样：下次遇到新类型（语音/sticker 等）直接
-            # 有原始 content 可查，不用再猜结构（merge_forward/转发卡接入就是这么补的课）
-            log(f"[未支持消息类型] type={msg.message_type} content={msg.content}")
-            send_text(chat_id, f"⚠️ 暂不支持「{msg.message_type}」类型消息"
-                               "（已记录原始报文，可让 bot 补充支持）。")
-            return
-
-        sender_id = ""
-        if data.sender and data.sender.sender_id:
-            sender_id = data.sender.sender_id.open_id or ""
-
-        # 发送者白名单：机器人等于电脑的远程入口，必须限制
-        if not ALLOWED_USERS:
-            # 记录首个发消息的人，便于自动完成白名单配置
-            try:
-                (STATE_DIR / "pending_user.json").write_text(
-                    json.dumps({"chat_id": chat_id, "open_id": sender_id,
-                                "updated": datetime.now().isoformat(timespec="seconds")},
-                               ensure_ascii=False), "utf-8")
-            except OSError:
-                pass
-            send_text(chat_id,
-                      "🔒 尚未配置发送者白名单，出于安全考虑暂不执行任何指令。\n\n"
-                      f"你的 open_id：{sender_id}\n\n"
-                      "请编辑 .env 设置 ALLOWED_USERS=<上面的 open_id>，然后重启机器人。")
-            return
-        if sender_id not in ALLOWED_USERS:
-            send_text(chat_id, "🔒 你不在白名单（ALLOWED_USERS）内，无法使用该机器人。")
-            return
-
+# 多 bot（12-11）：on_message 由 _make_on_message(bot_name) 按每个 WS 实例各造一份
+# （闭包捕获归属 bot 名）；单 bot 模式等价于原函数。on_recall/on_card_action/
+# on_app_version 不带 bot 语义（全走 chat_id 路由 + 全局状态），四个 WS 共用。
+def _make_on_message(bot_name: str):
+    def on_message(event: P2ImMessageReceiveV1) -> None:
+        """WebSocket 事件回调：只做快速解析与分发，重活交给工作线程（避免阻塞事件循环）。"""
         try:
-            if msg.message_type == "post":
-                # 富文本消息（11-14：带格式复制粘贴进飞书会变成这个类型，
-                # 不是纯文本）——复用引用回复已有的段落抽取器拿纯文本
-                text = _parent_text_from_message("post", msg.content or "")
-            else:
-                text = json.loads(msg.content or "{}").get("text", "")
-        except json.JSONDecodeError:
-            return
-
-        # 群聊：默认需 @机器人（白名单负责拦截外人）；/listen 开启的群免 @ 全量接收
-        if _chat_types.get(chat_id) != msg.chat_type:   # 类型只在变化时落盘（低频）
-            first_seen_chat = _chat_types.get(chat_id) is None   # 本聊天首条消息
-            _chat_types[chat_id] = msg.chat_type
-            save_chat_types()
-            if first_seen_chat and chat_id not in _quiet:
-                # 新聊天默认 quiet（12-09 用户需求：创建群聊默认进入静默模式）。
-                # 只对新群生效——存量聊天的开关状态不动（尊重已有偏好）。
-                # 关闭随时 /unquiet；发送侧的首次回复带一行说明（省一条主动通知）。
-                _quiet.add(chat_id)
-                save_quiet()
-                threading.Thread(target=send_text, args=(chat_id,
-                    "🔕 新聊天默认开启静默模式：过程性输出不刷屏，只推状态卡、"
-                    "最终结果与权限确认（/unquiet 切回实时转发）。"), daemon=True).start()
-
-        # 两人群（你+bot）自动免 @ 直连（12-08 用户需求：建群只有我和 bot 就默认
-        # listen）。判定一次即缓存——含"非两人群"也缓存，避免每条消息查 API；
-        # 用户手动 /listen 关闭后不再自动重开（判定已记，尊重手动选择）
-        if msg.chat_type == "group" and chat_id not in _listen \
-                and _maybe_auto_listen(chat_id):
-            threading.Thread(target=send_text, args=(chat_id,
-                "👥 检测到本群只有你和我，已自动开启免 @ 直连模式"
-                "（所有消息直接处理，无需 @机器人；发 /listen 可关闭）。"), daemon=True).start()
-
-        # 文件/图片消息（11-12）：下载→分流抽取→转 Claude 读取分析。
-        # 群聊与文本同口径：仅 /listen 开启的群响应（文件消息不带 @ 机制）。
-        if msg.message_type in ("file", "image"):
-            if msg.chat_type == "group":
-                with _listen_lock:
-                    if chat_id not in _listen:
-                        return
-            _ingest_message_file(chat_id, msg, sender_id)
-            return
-        if msg.message_type == "merge_forward":
-            # 合并转发聊天记录（11-14）：群聊口径同 file/image（不带 @ 机制，
-            # 仅 /listen 群响应）；原始 content 落日志校准结构，转述走 dispatch
-            # 全链路（排队/互斥/quiet/撤回记账 mid 全兼容）
-            if msg.chat_type == "group":
-                with _listen_lock:
-                    if chat_id not in _listen:
-                        return
-            log(f"[聊天记录原始报文] {msg.content}")
-            prompt = _merge_forward_to_prompt(msg.content or "")
-            dispatch_text(chat_id, prompt, sender_id=sender_id,
-                          mid=(msg.message_id or "").strip())
-            return
-        if msg.message_type in ("interactive", "todo", "share_chat", "share_group"):
-            # 转发卡片/待办/名片（11-28 用户需求）：抽卡片文本转 prompt。
-            # 群聊口径同 merge_forward（卡片消息没有 @ 机制，仅 /listen 群响应）；
-            # 单聊直接响应。原始 content 落日志校准（user_dsl 结构来自实样，
-            # 新形态出现时对照）。
-            if msg.chat_type == "group":
-                with _listen_lock:
-                    if chat_id not in _listen:
-                        return
-            log(f"[卡片消息原始报文] type={msg.message_type} {str(msg.content)[:300]}")
-            body = _parent_text_from_message(msg.message_type, msg.content or "")
-            prompt = (f"[转发卡片] 用户转发了一张卡片消息（{msg.message_type}），"
-                      "卡片内容如下，请阅读（用户可能基于它提问或交代任务）：\n"
-                      + (body or "（卡片内容抽取为空——可能只有图片/交互组件）"))
-            dispatch_text(chat_id, prompt, sender_id=sender_id,
-                          mid=(msg.message_id or "").strip())
-            return
-        if msg.chat_type == "group":
-            with _listen_lock:
-                listen = chat_id in _listen
-            if not (msg.mentions or listen):
-                # 白名单用户发了裸命令（没 @）：提示怎么触发/怎么开免 @（10 分钟限频防刷屏）
-                if text.startswith("/") and sender_id in ALLOWED_USERS \
-                        and time.time() - _hint_ts.get(chat_id, 0) > 600:
-                    _hint_ts[chat_id] = time.time()
-                    send_text(chat_id, "（群聊里需要 @机器人 才会响应，如 @机器人 /status。\n"
-                                       "只有你+机器人的群可以 @机器人 /listen 开启免 @ 直连模式，"
-                                       "之后所有消息直接处理）")
+            _ws_ev["last"] = time.time()   # 收到推送即视为 WS 活着（半开聋检测的反例）
+            data = event.event
+            msg = data.message
+            if msg is None:
                 return
-            for m in msg.mentions or []:
-                text = text.replace(m.key or "", "")
+            chat_id = msg.chat_id
+
+            # ---- 多 bot 路由（12-11 同群双拉防护）----
+            # ① 首见聊天：登记归属（消息来自哪个 bot 的 WS 就归谁）+落盘。
+            # ② 已有归属且不是本 bot：非 text 消息直接忽略；text 消息按 @ 改归属
+            #    （@ 了别的 bot=换管家，转给那个 bot 处理）——@ 提及是用户意图的
+            #    明确表达，白名单已在上游拦外人，不存在误触。
+            owner = _chat_bot_of(chat_id)
+            first_seen = chat_id not in _chat_bots
+            if first_seen:
+                with _chat_bots_lock:
+                    _chat_bots[chat_id] = bot_name
+                save_chat_bots()
+                owner = bot_name
+            elif owner != bot_name:
+                if msg.message_type != "text":
+                    return   # 非 text（文件/卡片等）无 @ 机制，只认群管家
+                # 本条消息 @ 了任何 bot（含自己）才算"换管家意图"——两个 bot 的
+                # WS 都推得到群消息，@ 了谁的 open_id 谁就是新管家
+                new_owner = _owner_of_mention(msg.mentions)
+                if new_owner == owner:
+                    return   # 还是 @ 现任管家：本 bot 不是新管家，忽略
+                with _chat_bots_lock:
+                    _chat_bots[chat_id] = owner = new_owner
+                save_chat_bots()
+                log(f"[多 bot] {chat_id[-6:]}… 群管家按 @ 提及换为 {owner}")
+            if _BOTS.get(bot_name, {}).get("open_id") is None and len(_BOTS) > 1:
+                pass   # open_id 未拉到（info API 失败）：退化宽松判定（下方 mentions 判定兜底）
+
+            if msg.message_type not in ("text", "post", "file", "image", "merge_forward",
+                                        "interactive", "todo", "share_chat", "share_group"):
+                # 拒收前留全量实样：下次遇到新类型（语音/sticker 等）直接
+                # 有原始 content 可查，不用再猜结构（merge_forward/转发卡接入就是这么补的课）
+                log(f"[未支持消息类型] type={msg.message_type} content={msg.content}")
+                send_text(chat_id, f"⚠️ 暂不支持「{msg.message_type}」类型消息"
+                                   "（已记录原始报文，可让 bot 补充支持）。")
+                return
+
+            sender_id = ""
+            if data.sender and data.sender.sender_id:
+                sender_id = data.sender.sender_id.open_id or ""
+
+            # 发送者白名单：机器人等于电脑的远程入口，必须限制
+            if not ALLOWED_USERS:
+                # 记录首个发消息的人，便于自动完成白名单配置
+                try:
+                    (STATE_DIR / "pending_user.json").write_text(
+                        json.dumps({"chat_id": chat_id, "open_id": sender_id,
+                                    "updated": datetime.now().isoformat(timespec="seconds")},
+                                   ensure_ascii=False), "utf-8")
+                except OSError:
+                    pass
+                send_text(chat_id,
+                          "🔒 尚未配置发送者白名单，出于安全考虑暂不执行任何指令。\n\n"
+                          f"你的 open_id：{sender_id}\n\n"
+                          "请编辑 .env 设置 ALLOWED_USERS=<上面的 open_id>，然后重启机器人。")
+                return
+            if sender_id not in ALLOWED_USERS:
+                send_text(chat_id, "🔒 你不在白名单（ALLOWED_USERS）内，无法使用该机器人。")
+                return
+
+            try:
+                if msg.message_type == "post":
+                    # 富文本消息（11-14：带格式复制粘贴进飞书会变成这个类型，
+                    # 不是纯文本）——复用引用回复已有的段落抽取器拿纯文本
+                    text = _parent_text_from_message("post", msg.content or "")
+                else:
+                    text = json.loads(msg.content or "{}").get("text", "")
+            except json.JSONDecodeError:
+                return
+
+            # 群聊：默认需 @机器人（白名单负责拦截外人）；/listen 开启的群免 @ 全量接收
+            if _chat_types.get(chat_id) != msg.chat_type:   # 类型只在变化时落盘（低频）
+                first_seen_chat = _chat_types.get(chat_id) is None   # 本聊天首条消息
+                _chat_types[chat_id] = msg.chat_type
+                save_chat_types()
+                if first_seen_chat and chat_id not in _quiet:
+                    # 新聊天默认 quiet（12-09 用户需求：创建群聊默认进入静默模式）。
+                    # 只对新群生效——存量聊天的开关状态不动（尊重已有偏好）。
+                    # 关闭随时 /unquiet；发送侧的首次回复带一行说明（省一条主动通知）。
+                    _quiet.add(chat_id)
+                    save_quiet()
+                    threading.Thread(target=send_text, args=(chat_id,
+                        "🔕 新聊天默认开启静默模式：过程性输出不刷屏，只推状态卡、"
+                        "最终结果与权限确认（/unquiet 切回实时转发）。"), daemon=True).start()
+
+            # 两人群（你+bot）自动免 @ 直连（12-08 用户需求：建群只有我和 bot 就默认
+            # listen）。判定一次即缓存——含"非两人群"也缓存，避免每条消息查 API；
+            # 用户手动 /listen 关闭后不再自动重开（判定已记，尊重手动选择）
+            if msg.chat_type == "group" and chat_id not in _listen \
+                    and _maybe_auto_listen(chat_id):
+                threading.Thread(target=send_text, args=(chat_id,
+                    "👥 检测到本群只有你和我，已自动开启免 @ 直连模式"
+                    "（所有消息直接处理，无需 @机器人；发 /listen 可关闭）。"), daemon=True).start()
+
+            # 文件/图片消息（11-12）：下载→分流抽取→转 Claude 读取分析。
+            # 群聊与文本同口径：仅 /listen 开启的群响应（文件消息不带 @ 机制）。
+            if msg.message_type in ("file", "image"):
+                if msg.chat_type == "group":
+                    with _listen_lock:
+                        if chat_id not in _listen:
+                            return
+                _ingest_message_file(chat_id, msg, sender_id)
+                return
+            if msg.message_type == "merge_forward":
+                # 合并转发聊天记录（11-14）：群聊口径同 file/image（不带 @ 机制，
+                # 仅 /listen 群响应）；原始 content 落日志校准结构，转述走 dispatch
+                # 全链路（排队/互斥/quiet/撤回记账 mid 全兼容）
+                if msg.chat_type == "group":
+                    with _listen_lock:
+                        if chat_id not in _listen:
+                            return
+                log(f"[聊天记录原始报文] {msg.content}")
+                prompt = _merge_forward_to_prompt(msg.content or "")
+                dispatch_text(chat_id, prompt, sender_id=sender_id,
+                              mid=(msg.message_id or "").strip())
+                return
+            if msg.message_type in ("interactive", "todo", "share_chat", "share_group"):
+                # 转发卡片/待办/名片（11-28 用户需求）：抽卡片文本转 prompt。
+                # 群聊口径同 merge_forward（卡片消息没有 @ 机制，仅 /listen 群响应）；
+                # 单聊直接响应。原始 content 落日志校准（user_dsl 结构来自实样，
+                # 新形态出现时对照）。
+                if msg.chat_type == "group":
+                    with _listen_lock:
+                        if chat_id not in _listen:
+                            return
+                log(f"[卡片消息原始报文] type={msg.message_type} {str(msg.content)[:300]}")
+                body = _parent_text_from_message(msg.message_type, msg.content or "")
+                prompt = (f"[转发卡片] 用户转发了一张卡片消息（{msg.message_type}），"
+                          "卡片内容如下，请阅读（用户可能基于它提问或交代任务）：\n"
+                          + (body or "（卡片内容抽取为空——可能只有图片/交互组件）"))
+                dispatch_text(chat_id, prompt, sender_id=sender_id,
+                              mid=(msg.message_id or "").strip())
+                return
+            if msg.chat_type == "group":
+                with _listen_lock:
+                    listen = chat_id in _listen
+                if not (msg.mentions or listen):
+                    # 白名单用户发了裸命令（没 @）：提示怎么触发/怎么开免 @（10 分钟限频防刷屏）
+                    if text.startswith("/") and sender_id in ALLOWED_USERS \
+                            and time.time() - _hint_ts.get(chat_id, 0) > 600:
+                        _hint_ts[chat_id] = time.time()
+                        send_text(chat_id, "（群聊里需要 @机器人 才会响应，如 @机器人 /status。\n"
+                                           "只有你+机器人的群可以 @机器人 /listen 开启免 @ 直连模式，"
+                                           "之后所有消息直接处理）")
+                    return
+                # 多 bot 同群（12-11）：mentions 里 @ 的必须是自己（open_id 判定）——
+                # @ 了另一个 bot 的消息本 bot 不响应（归属路由已在上游处理，这里
+                # 兜底同群首轮未登记场景）。单 bot 模式 open_id 缺省跳过判定，行为不变。
+                my_oid = _BOTS.get(bot_name, {}).get("open_id") or ""
+                if my_oid and not any((m.id or "") == my_oid for m in msg.mentions or []):
+                    return
+                for m in msg.mentions or []:
+                    text = text.replace(m.key or "", "")
+                text = text.strip()
+                if not text:
+                    return
+
             text = text.strip()
             if not text:
                 return
+            dispatch_text(chat_id, text, parent_mid=(msg.parent_id or "").strip(),
+                          mid=(msg.message_id or "").strip())
+        except Exception as e:
+            print(f"[处理消息出错] {e!r}")
+    return on_message
 
-        text = text.strip()
-        if not text:
-            return
-        dispatch_text(chat_id, text, parent_mid=(msg.parent_id or "").strip(),
-                      mid=(msg.message_id or "").strip())
-    except Exception as e:
-        print(f"[处理消息出错] {e!r}")
+
+def _owner_of_mention(mentions) -> str:
+    """mentions 里第一个命中 bot open_id 的 bot 名；无命中回退默认 bot。"""
+    for m in mentions or []:
+        mid = (m.id or "").strip()
+        for name, b in _BOTS.items():
+            if mid and b.get("open_id") == mid:
+                return name
+    return _BOT_DEFS[0]["name"] if _BOT_DEFS else "main"
 
 
 # ---------------- 撤回处理（11-10：发出后撤回的消息） ----------------
@@ -6818,12 +6964,13 @@ def _merge_forward_to_prompt(content_str: str) -> str:
             + "\n请阅读这段聊天记录（用户可能基于它提问或交代任务）。")
 
 
-def _fetch_quoted_text(message_id: str) -> str:
+def _fetch_quoted_text(chat_id: str, message_id: str) -> str:
     """按 message_id 拉被引用原消息的文本（本 SDK 版本响应体在 items[0].body.content）。
-    全程容错：拉不到/权限不够/已删除 → 空串，调用方按普通消息发。"""
+    全程容错：拉不到/权限不够/已删除 → 空串，调用方按普通消息发。
+    chat_id 用于多 bot 发送身份路由（12-11）。"""
     try:
         req = GetMessageRequest.builder().message_id(message_id).build()
-        resp = api.im.v1.message.get(req)
+        resp = _api_for(chat_id).im.v1.message.get(req)
         if not (resp and resp.success() and resp.data and resp.data.items):
             return ""
         m0 = resp.data.items[0]
@@ -6850,7 +6997,7 @@ def _quoted_prompt(quote: str, reply: str) -> str:
 
 def _run_task_with_quote(chat_id: str, text: str, parent_mid: str) -> None:
     """引用回复的任务线程：拉原消息拼 prompt 后照常执行（拉不到就退回纯回复文本）。"""
-    quote = _fetch_quoted_text(parent_mid)
+    quote = _fetch_quoted_text(chat_id, parent_mid)
     run_task(chat_id, _quoted_prompt(quote, text) if quote else text)
 
 
@@ -7190,6 +7337,84 @@ def _boot_notice() -> None:
     threading.Thread(target=_notice, daemon=True).start()
 
 
+# ---------------- 多 bot WS 启动（12-11，docs/multi-bot-design.md §2.2/§2.6） ----------------
+# SDK 的 ws.Client 把事件 loop 做成模块级全局（ws/client.py:35），双线程双实例
+# 必死（"This event loop is already running"，12-08 实验 #1 实证）。多 bot 只能
+# 在同一 loop 上自组装：逐 client _connect + create_task(_ping_loop) +
+# create_task(_receive_message_loop)，最后 run_until_complete(_select()) 常驻。
+# 这层依赖 SDK 私有方法（_connect/_ping_loop/_select/_reconnect）——封装在本函数
+# 一处，SDK 升级只改这里（12-08 实验 #2 实证 v1.7.5 可行）。
+def _multi_start() -> None:
+    import asyncio
+    from lark_oapi.ws import client as _wsc
+
+    loop = _wsc.loop   # SDK 模块级 loop（所有 client 实例共享同一个）
+
+    async def _receive_forever(bot_name: str, c) -> None:
+        """收帧循环 + 自包容错重连：SDK 的 _receive_message_loop 断线时自己调
+        _reconnect，但 _reconnect 抛 ClientException 会带走整个 task（12-08 实验
+        实证裸 task 会死）——包一层 while True 永远重试，bot 不因一次服务端
+        不可达就静默失联。"""
+        while True:
+            try:
+                await c._receive_message_loop()
+                # 正常退出（conn 被置 None 等）也要重连
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log(f"[多 bot {bot_name}] 收帧循环退出（{e!r}）")
+            try:
+                await c._disconnect()
+            except Exception:
+                pass
+            while True:
+                try:
+                    await c._reconnect()
+                    break   # 重连成功：_reconnect 内部 _try_connect 成功后回到收帧
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log(f"[多 bot {bot_name}] 重连失败（{e!r}），10s 后再试")
+                    await asyncio.sleep(10)
+
+    connected, failed = [], []
+    for name, b in _BOTS.items():
+        c = b["ws"]
+        try:
+            loop.run_until_complete(c._connect())
+            connected.append(name)
+        except Exception as e:
+            failed.append(name)
+            log(f"[多 bot {name}] 首连失败（{e!r}），转入后台重连")
+        loop.create_task(c._ping_loop())
+        loop.create_task(_receive_forever(name, c))
+    print(f"✅ 多 bot WS 启动：{'、'.join(connected) or '无'} 已连接"
+          + (f"｜后台重连：{'、'.join(failed)}" if failed else ""))
+    loop.run_until_complete(_wsc._select())   # 常驻（SDK 的占位 select）
+
+
+def _fetch_bot_open_id(name: str, app_id: str, app_secret: str) -> str:
+    """拉 bot 应用身份 open_id（@ 提及路由用，12-11）。失败返回 ""（@ 路由
+    退化宽松判定——单 bot 或拉不到时不做 open_id 比对，行为同旧版）。"""
+    try:
+        r = requests.post(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            json={"app_id": app_id, "app_secret": app_secret}, timeout=10)
+        tok = (r.json() or {}).get("tenant_access_token") or ""
+        if not tok:
+            log(f"[多 bot {name}] tenant_access_token 获取失败（@ 路由降级）")
+            return ""
+        r2 = requests.get("https://open.feishu.cn/open-apis/bot/v3/info/",
+                          headers={"Authorization": f"Bearer {tok}"}, timeout=10)
+        oid = ((r2.json() or {}).get("bot") or {}).get("open_id") or ""
+        if oid:
+            log(f"[多 bot {name}] 身份已拉取 open_id=…{oid[-4:]}")
+        return oid
+    except Exception as e:
+        log(f"[多 bot {name}] open_id 拉取失败（{e!r}；@ 路由降级）")
+        return ""
+
+
 def main() -> None:
     if not CLAUDE_PATH:
         sys.exit("❌ 找不到 claude 命令。请确认已安装 Claude Code 并在 PATH 中，"
@@ -7261,23 +7486,33 @@ def main() -> None:
     # WS 未连也能跑——飞书侧转发等连接建立后自然送达。
     _recover_interrupted_sessions()
 
-    handler = lark.EventDispatcherHandler.builder("", "") \
-        .register_p2_im_message_receive_v1(on_message) \
-        .register_p2_im_message_recalled_v1(on_recall) \
-        .register_p2_card_action_trigger(on_card_action) \
-        .register_p2_application_application_app_version_audit_v6(on_app_version) \
-        .build()
-
-    ws = lark.ws.Client(APP_ID, APP_SECRET,
-                        event_handler=handler,
-                        log_level=lark.LogLevel.INFO,
-                        auto_reconnect=True)
+    # ---- WS 实例与 open_id（12-11 多 bot：每 bot 一条 WS + bot/v3/info 拉身份）----
+    # 单 bot：_BOTS 只一项，ws 变量=唯一实例（行为与旧代码一致）；open_id 拉
+    # 失败不阻塞启动（@ 路由退化宽松判定）。
+    for d in _BOT_DEFS:
+        handler = lark.EventDispatcherHandler.builder("", "") \
+            .register_p2_im_message_receive_v1(_make_on_message(d["name"])) \
+            .register_p2_im_message_recalled_v1(on_recall) \
+            .register_p2_card_action_trigger(on_card_action) \
+            .register_p2_application_application_app_version_audit_v6(on_app_version) \
+            .build()
+        _BOTS[d["name"]] = {
+            "api": _build_api(d["app_id"], d["app_secret"]) if d["name"] != _BOT_DEFS[0]["name"] else api,
+            "ws": lark.ws.Client(d["app_id"], d["app_secret"],
+                                 event_handler=handler,
+                                 log_level=lark.LogLevel.INFO,
+                                 auto_reconnect=True),
+            "open_id": _fetch_bot_open_id(d["name"], d["app_id"], d["app_secret"]),
+        }
+    ws = _BOTS[_BOT_DEFS[0]["name"]]["ws"]   # 兼容层：既有引用=默认 bot 的 WS
 
     print("✅ 飞书机器人已启动（WebSocket 长连接，无需公网 IP）")
     print(f"   Claude：{CLAUDE_PATH}")
     print(f"   工作目录：{WORK_DIR}")
     print(f"   权限模式（全局默认）：{PERMISSION_MODE or 'default'}｜超时：{CLAUDE_TIMEOUT if CLAUDE_TIMEOUT > 0 else '不限时'}｜转发工具调用：{'开' if FORWARD_TOOLS else '关'}")
     print(f"   白名单：{len(ALLOWED_USERS)} 人" + ("" if ALLOWED_USERS else "（未配置，首条消息会提示如何配置）"))
+    print(f"   Bot 应用：{'、'.join(d['name'] for d in _BOT_DEFS)}"
+          + ("" if len(_BOT_DEFS) > 1 else "（单 bot 模式）"))
     # 权限确认通道：perm_mcp.py（claude 的 MCP 权限回调）连回本进程
     threading.Thread(target=_perm_server, daemon=True).start()
     # 跨会话转投通道（12-06）：relay_mcp.py 的 send_to_chat 工具经此唤醒目标分身
@@ -7292,7 +7527,10 @@ def main() -> None:
     threading.Thread(target=_task_remind_loop, daemon=True).start()
     print("   等待消息中…（Ctrl+C 退出）")
     _boot_notice()   # 重启完成通知（后台延时发私聊，只报一声，不影响主流程）
-    ws.start()  # 阻塞，断线自动重连
+    if len(_BOT_DEFS) <= 1:
+        ws.start()  # 阻塞，断线自动重连（单 bot：SDK 原生 start，行为不变）
+    else:
+        _multi_start()   # 多 bot：同一 loop 跑全部 WS（12-11，SDK 封装见函数注释）
 
 
 if __name__ == "__main__":

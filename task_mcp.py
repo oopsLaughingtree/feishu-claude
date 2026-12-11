@@ -75,7 +75,7 @@ def _same_volume_count(chat_id: str, base: str) -> int:
     return n
 
 
-def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
+def _rollover_task(old_guid: str, summary: str, full_entry: str, chat_id: str = "") -> str:
     """收卷：旧任务置完成+标注续接去向 → 开新卷（描述首行标注接续来源，
     本条进展直接写进新卷）→ 登记表换代。返回新卷 guid。
     用户定调（12-07）：进展时间线完整保留不清退——写满就开新卷续接，
@@ -99,7 +99,7 @@ def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
                       and (r.get("status") or "todo") == "done"
                       for r in _reg_load(chat_id))
     try:
-        old_desc = (getattr(_get_task(old_guid), "description", "") or "").strip()
+        old_desc = (getattr(_get_task(old_guid, chat_id), "description", "") or "").strip()
         note = (f"[{_now_tag()}] ✅ 本卷已写满（飞书描述上限），"
                 f"已续接 → 「{new_title}」")
         if note not in old_desc:
@@ -107,7 +107,7 @@ def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
             kw = {"description": (old_desc + "\n\n" + note).strip()}
             if not old_is_done:
                 kw["completed_at"] = int(time.time() * 1000)
-            _patch_task(old_guid, fields, **kw)
+            _patch_task(old_guid, fields, chat_id=chat_id, **kw)
     except Exception:
         pass   # 收尾标注失败不阻塞开卷（登记表与提示仍会指明去向）
     # 2) 开新卷：描述首行标注接续来源 + 本条进展；挂清单，指派用户（create 同口径）
@@ -123,7 +123,7 @@ def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
             .members([Member.builder().id(uid).type("user").role("assignee").build()] if uid else None)
             .build())
     req = CreateTaskRequest.builder().request_body(body).user_id_type("open_id").build()
-    resp = _client().task.v2.task.create(req)
+    resp = _client_for(chat_id).task.v2.task.create(req)
     if not resp.success():
         raise RuntimeError(f"续接任务创建失败 code={resp.code} msg={resp.msg}")
     t = resp.data.task
@@ -133,7 +133,7 @@ def _rollover_task(old_guid: str, summary: str, full_entry: str) -> str:
             req2 = (AddTasklistTaskRequest.builder().task_guid(guid).user_id_type("open_id")
                     .request_body(AddTasklistTaskRequestBody.builder()
                                   .tasklist_guid(TASKLIST_GUID).build()).build())
-            _client().task.v2.task.add_tasklist(req2)
+            _client_for(chat_id).task.v2.task.add_tasklist(req2)
         except Exception:
             pass
     # 3) 登记表：旧卷置 done（记续接去向），新卷 append（后续 update 默认定位它）
@@ -207,6 +207,28 @@ def _client():
     return _lark
 
 
+def _client_for(chat_id: str):
+    """多 bot（12-11）：按聊天归属 bot 选 API 身份（bot 侧落盘的
+    data/chat_bots.json 路由表）。未登记/读不到回退默认凭据——单 bot 部署
+    行为不变。任务 API 与消息 API 同一身份：任务在谁群里提醒，就该由谁的
+    凭据建（跨应用任务对用户不可见）。"""
+    try:
+        m = json.loads((BASE_DIR / "data" / "chat_bots.json").read_text(encoding="utf-8"))
+        name = str(m.get(chat_id) or "").strip()
+    except Exception:
+        name = ""
+    if not name:
+        return _client()
+    cfg = _cfg()
+    key = name.upper().replace("-", "_")
+    app_id = cfg.get(f"FEISHU_BOT_{key}_APP_ID", "")
+    app_secret = cfg.get(f"FEISHU_BOT_{key}_APP_SECRET", "")
+    if not (app_id and app_secret):
+        return _client()
+    import lark_oapi as lark
+    return (lark.Client.builder().app_id(app_id).app_secret(app_secret).build())
+
+
 def _reg_load(chat_id: str) -> list:
     try:
         d = json.loads((REG_DIR / f"{chat_id}.json").read_text(encoding="utf-8"))
@@ -235,7 +257,7 @@ def _send_text(chat_id: str, text: str) -> None:
                              .receive_id(chat_id).msg_type("text")
                              .content(json.dumps({"text": text}, ensure_ascii=False))
                              .build()).build())
-        _client().im.v1.message.send(req)
+        _client_for(chat_id).im.v1.message.send(req)
     except Exception:
         pass   # 提示消息失败静默——任务本体已成功，别让通知路径拖垮工具返回
 
@@ -256,16 +278,16 @@ def _resolve_guid(args: dict, chat_id: str = None) -> tuple:
     return None, "本会话没有未完成的已登记任务——先 create_task，或显式传 task_guid"
 
 
-def _get_task(guid: str):
+def _get_task(guid: str, chat_id: str = ""):
     from lark_oapi.api.task.v2 import GetTaskRequest
     req = GetTaskRequest.builder().task_guid(guid).user_id_type("open_id").build()
-    resp = _client().task.v2.task.get(req)
+    resp = _client_for(chat_id).task.v2.task.get(req)
     if not resp.success():
         raise RuntimeError(f"任务读取失败 code={resp.code} msg={resp.msg}")
     return resp.data.task
 
 
-def _patch_task(guid: str, fields: list, **kw) -> dict:
+def _patch_task(guid: str, fields: list, chat_id: str = "", **kw) -> dict:
     from lark_oapi.api.task.v2 import InputTask, PatchTaskRequest, PatchTaskRequestBody
     it = InputTask.builder()
     for k, v in kw.items():
@@ -275,7 +297,7 @@ def _patch_task(guid: str, fields: list, **kw) -> dict:
            .request_body(PatchTaskRequestBody.builder()
                          .task(it.build()).update_fields(fields).build())
            .build())
-    resp = _client().task.v2.task.patch(req)
+    resp = _client_for(chat_id).task.v2.task.patch(req)
     if not resp.success():
         raise RuntimeError(f"任务更新失败 code={resp.code} msg={resp.msg}")
     return {"ok": True}
@@ -314,7 +336,7 @@ def tool_create_task(args: dict, chat_id: str = None) -> dict:
             .build())
     req = (CreateTaskRequest.builder()
            .request_body(body).user_id_type("open_id").build())
-    resp = _client().task.v2.task.create(req)
+    resp = _client_for(chat_id).task.v2.task.create(req)
     if not resp.success():
         return {"error": f"任务创建失败 code={resp.code} msg={resp.msg}"}
     t = resp.data.task
@@ -328,7 +350,7 @@ def tool_create_task(args: dict, chat_id: str = None) -> dict:
                     .request_body(AddTasklistTaskRequestBody.builder()
                                   .tasklist_guid(TASKLIST_GUID).build())
                     .build())
-            _client().task.v2.task.add_tasklist(req2)
+            _client_for(chat_id).task.v2.task.add_tasklist(req2)
         except Exception:
             pass
     rows = _reg_load(chat_id)
@@ -366,14 +388,14 @@ def tool_update_task(args: dict, chat_id: str = None) -> dict:
     progress = _clip_progress(progress)
     entry = f"[{_now_tag()}] 进展：{progress}"
     try:
-        t = _get_task(guid)
+        t = _get_task(guid, chat_id)
         desc = (getattr(t, "description", "") or "").strip()
         if not desc:
             desc = "（任务进行中，进展见下方时间线）"
         if len(desc) + len(entry) + 2 > DESC_SOFT_LIMIT:
             # 本卷写满：收卷开新卷（本条进展写进新卷），旧卷标注去向并关掉。
             # 进展时间线完整保留（用户定调 12-07）——分卷不清退。
-            new_guid = _rollover_task(guid, summary, entry)
+            new_guid = _rollover_task(guid, summary, entry, chat_id)
             return {"ok": True, "task_guid": new_guid, "summary": summary,
                     "rolled": True,
                     "note": "本卷进展已写满，已收卷并续接为新任务（原任务已置完成并"
@@ -402,7 +424,7 @@ def tool_complete_task(args: dict, chat_id: str = None) -> dict:
         return {"ok": True, "task_guid": guid, "already_done": True,
                 "note": f"任务 {guid[:8]} 已是完成状态（幂等跳过）"}
     try:
-        t = _get_task(guid)
+        t = _get_task(guid, chat_id)
         desc = (getattr(t, "description", "") or "").strip()
         done_line = f"[{_now_tag()}] ✅ 完成" + (f"：{result}" if result else "")
         # 历史超长数据兜底（正常路径不会走到：update 在 2400 就收卷，活动卷恒 <2600）
