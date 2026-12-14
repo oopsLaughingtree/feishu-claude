@@ -1121,6 +1121,33 @@ def _send_card(chat_id: str, card: dict):
     return msg_id
 
 
+FEISHU_TABLE_LIMIT = 5   # 飞书 markdown 卡片单卡表格数上限（实测 230099/11310
+                          # card table number over limit；12-14 astra 长回复一块 9-12 表触限整卡被拒）
+
+def _split_by_tables(chunks: list) -> list:
+    """表格数分段（12-14，纯函数可单测）：每卡表格分隔行数 ≤ FEISHU_TABLE_LIMIT。
+    在 _split_chunks 的长度分段之上二次切：数段内的分隔行（|---）超限则按边界行切开。
+    内容不丢（切点落在行边界）；无表格原样返回。"""
+    out = []
+    for ch in chunks:
+        lines = ch.split(chr(10))
+        n_tbl = sum(1 for l in lines if l.strip().startswith("|") and "---" in l)
+        if n_tbl <= FEISHU_TABLE_LIMIT:
+            out.append(ch)
+            continue
+        cur, cnt = [], 0
+        for l in lines:
+            if l.strip().startswith("|") and "---" in l:
+                cnt += 1
+                if cnt > FEISHU_TABLE_LIMIT:
+                    out.append(chr(10).join(cur))
+                    cur, cnt = [], 1   # 新卡从本张分隔行重新计数
+            cur.append(l)
+        if cur:
+            out.append(chr(10).join(cur))
+    return [c for c in out if c.strip()]
+
+
 def send_markdown(chat_id: str, text: str) -> None:
     """发 markdown 卡片：2.0 + markdown 组件渲染（飞书 text 消息不渲染 markdown，
     静默模式的结果此前走 send_text 原样显示 #/**/` 等标记——11-07 实测用户报障）。
@@ -1131,7 +1158,7 @@ def send_markdown(chat_id: str, text: str) -> None:
     text = (text or "").strip()
     if not text:
         return
-    chunks = _split_chunks(text)
+    chunks = _split_by_tables(_split_chunks(text))
     for i, chunk in enumerate(chunks):
         card = {"schema": "2.0",
                 "body": {"elements": [{"tag": "markdown",
@@ -1291,7 +1318,7 @@ class _LiveReply:
                 if len(rest) < MAX_CHUNK else None
             if mid is None and len(rest) >= MAX_CHUNK:
                 # 剩余部分超限：逐段续卡（段间节流，11-27 旧版连发撞 create 频控）
-                for i, c in enumerate(_split_chunks(rest)):
+                for i, c in enumerate(_split_by_tables(_split_chunks(rest))):
                     if i:
                         time.sleep(SEND_INTERVAL)
                     mid = _send_card(self.chat_id, self._card(c, False))
