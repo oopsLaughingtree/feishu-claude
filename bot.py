@@ -2062,6 +2062,7 @@ def _write_to_session(slot: dict, text: str) -> bool:
         # 新消息清上一回合的末文本块（_finish_turn 兜底用）：本回合的回复只会
         # 出现在这条消息之后的 assistant 块里，不清会把旧回合答案重发一遍
         slot["last_text_block"] = ""
+        slot["p_milestone_last"] = ""   # 里程碑相似判定的回合边界（12-14）
         # 同理清上一回合的末次 usage（HUD 上下文数据源）：回合零 assistant 事件的
         # 边缘路径（起手就报错）退回 result.usage，宁可少记不记错的
         slot["last_usage"] = None
@@ -2193,7 +2194,30 @@ _trail_push.n = 0
 # 发进聊天区成一条消息（进展可读），不设长度阈值——模型在工具间隙主动说的话
 # 都值得进聊天流（12-01 用户拍板）；"好的/继续中"类极短过渡语自然也被转发，
 # 若嫌吵属 /quiet 语义的另一档（未实现时先全转发，宁可多不可漏）。
-QUIET_MILESTONE_MIN = 0    # 阶段性总结进聊天区的最短长度（0=不设阈值全转发）
+QUIET_MILESTONE_MIN = 80   # 阶段性总结进聊天区的最短长度（12-14 从 0 收紧：
+                            # astra 类模型每个 API 轮都吐一段计划自述，全转发刷屏）
+QUIET_MILESTONE_SELF_TALK = ("我会", "我要", "接下来", "计划是", "目标是", "先看",
+                             "现在去", "让我", "我打算", "本回合")   # 计划自述开头词
+QUIET_MILESTONE_SIM = 30   # 同回合相邻里程碑的前缀相似窗口（字符）——高重合折叠
+
+
+
+def _milestone_worth_sending(text: str, prev_sent: str) -> bool:
+    """quiet 里程碑放行判定（12-14 astra 刷屏修复，纯函数可单测）。
+    三重过滤：① 长度不足不发；② 计划自述不发（只进状态卡轨迹）；
+    ③ 与上一条已发里程碑前缀高度重合折叠（同回合模型反复重写同一计划）。"""
+    t = (text or "").strip()
+    if len(t) < QUIET_MILESTONE_MIN:
+        return False
+    if len(t) < 200 and t.startswith(QUIET_MILESTONE_SELF_TALK):
+        return False
+    if prev_sent and len(t) >= QUIET_MILESTONE_SIM:
+        a, b = t[:QUIET_MILESTONE_SIM], prev_sent[:QUIET_MILESTONE_SIM]
+        same = sum(1 for x, y in zip(a, b) if x == y)
+        if same >= QUIET_MILESTONE_SIM - 4:
+            return False
+    return True
+
 
 
 def _quiet_milestone(chat_id: str, final: str, slot: dict) -> None:
@@ -2222,6 +2246,9 @@ def _quiet_milestone_flush(chat_id: str, slot: dict, final_of_turn: bool = False
     pending = slot.pop("p_milestone_pending", None)
     if not pending or final_of_turn:
         return
+    if not _milestone_worth_sending(pending, slot.get("p_milestone_last") or ""):
+        return
+    slot["p_milestone_last"] = pending
     send_markdown(chat_id, pending)
 
 
