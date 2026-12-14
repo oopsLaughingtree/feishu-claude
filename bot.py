@@ -2274,11 +2274,29 @@ _API_ERR_CN = {   # stdout api_retry 行的 error 字段 → 展示文案（实�
     "timeout_error": "超时",
     "api_connection_error": "网络连接失败",
     "api_error": "接口错误",
+    # 网关类别名（12-14 实测 new_api 网关：与 Anthropic 标准名差一撮，不映射会原样透出）
+    "authentication_failed": "认证失败",
+    "new_api_error": "网关错误",
 }
 
 
 def _api_err_cn(err: str) -> str:
     return _API_ERR_CN.get((err or "").strip(), err or "未知错误")
+
+
+def _api_err_full(err: str, status=None, err_type: str = "", detail: str = "") -> str:
+    """API 错误的完整描述（12-14 用户报障：网关 401 后端 DB 连接池满被 CLI 归类成
+    authentication_failed，类别名误导排障）。格式：类别（HTTP 401 · new_api_error）
+    + 换行原始详情；详情空则退纯类别。纯函数可单测。"""
+    s = _api_err_cn(err)
+    if status:
+        s += f"（HTTP {status}"
+        if err_type:
+            s += f" · {err_type}"
+        s += "）"
+    if detail:
+        s += chr(10) + "↳ " + detail[:200]
+    return s
 
 
 def _progress_card(title: str, md: str) -> dict:
@@ -2682,10 +2700,14 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                 # assistant/stream_event 到达 = 重试成功，帧文案自动恢复。
                 slot["p_retry_n"] = slot.get("p_retry_n", 0) + 1
                 slot["p_retry_err"] = e.data.get("error") or ""
+                slot["p_retry_detail"] = _api_err_full(
+                    e.data.get("error") or "",
+                    e.data.get("status"), e.data.get("err_type") or "",
+                    e.data.get("detail") or "")
                 if slot["p_retry_n"] == 1 and chat_id not in _quiet:
                     extra = "，可 /provider 切换供应商" if "rate" in slot["p_retry_err"] else ""
-                    send_text(chat_id, "⚠️ 上游 API 报错（" + _api_err_cn(slot["p_retry_err"]) +
-                             "），Claude 正在自动重试（最多 10 次，可能要等几分钟" + extra + "）…")
+                    send_text(chat_id, "⚠️ 上游 API 报错：" + chr(10) + slot["p_retry_detail"] +
+                             chr(10) + "Claude 正在自动重试（最多 10 次，可能要等几分钟" + extra + "）…")
             elif etype == "tool_result":
                 # tool_result 事件（11-27）：结算轨迹里对应工具的耗时与成败。
                 _trail_settle(slot, e.data.get("tid") or "", bool(e.data.get("ok")))

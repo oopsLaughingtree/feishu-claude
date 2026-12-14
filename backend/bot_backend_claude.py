@@ -17,6 +17,24 @@ import sys
 from backend.base import AgentBackend, Event
 
 
+def _api_retry_detail(evt: dict) -> str:
+    """api_retry 事件的原始报错正文（12-14）：CLI 归一化只留 error 类别名，
+    真实原因藏在 content 文本里（如「401 · Too many database connections」）。
+    取 assistant 消息 content 的 text 块，截 200 字；空返回 ""。"""
+    try:
+        for b in (evt.get("message") or {}).get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                t = str(b["text"]).strip()
+                # 去掉引导句（"Please run /login · " 之类前缀噪声）
+                if "·" in t[:60]:
+                    t = t.split("·", 1)[1].strip() or t
+                return t[:200]
+    except Exception:
+        pass
+    return ""
+
+
+
 class ClaudeBackend(AgentBackend):
     name = "claude"
     display = "Claude Code"
@@ -134,7 +152,13 @@ class ClaudeBackend(AgentBackend):
             return Event("init", sid=sid) if sid else None
 
         if etype == "system" and evt.get("subtype") == "api_retry":
-            return Event("api_retry", error=str(evt.get("error") or ""))
+            # 详情透传（12-14：网关报错的具体原因在 apiErrorStatus/apiErrorType/
+            # content 里，只传 error 类别名会把它全丢——用户实测网关后端 DB 连接
+            # 池满被归类成 authentication_failed，类别名误导排障方向）
+            return Event("api_retry", error=str(evt.get("error") or ""),
+                         status=evt.get("apiErrorStatus"),
+                         err_type=str(evt.get("apiErrorType") or ""),
+                         detail=_api_retry_detail(evt))
 
         if etype == "system" and evt.get("subtype") == "hook_started":
             return None   # hook 生命周期事件，转发层不消费
