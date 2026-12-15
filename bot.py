@@ -1873,7 +1873,7 @@ def _relay_deliver(from_chat: str, to_chat: str, disp: str, content: str,
     """/msg 的投递落地：run_task 注入目标聊天（拉起+必达）→ 回执发起方。
     目标解析在调用方完成（/msg 的 _parse_msg_arg / relay_mcp 的 _relay_conn）。"""
     run_task(to_chat, f"[跨会话转投] {src_desc}通过飞书机器人转来以下内容"
-                      "（等同亲自发消息，请直接处理）：\n\n{content}")
+                      f"（等同亲自发消息，请直接处理）：\n\n{content}")
     send_text(from_chat, f"📨 已转投到「{disp}」——对方分身将被拉起并收到消息。")
 
 
@@ -1923,7 +1923,7 @@ def _relay_conn(conn) -> None:
                     src = _chat_name(src_chat) or (_chat_label(src_chat).strip("[]") or "另一个飞书会话")
                     run_task(chat2, f"[跨会话协作] 「{src}」的 Claude 分身通过机器人转来以下内容"
                                     "（bot 保证送达并已拉起本会话；请直接处理，处理后可用"
-                                    " send_to_chat 工具或请用户转投回复）：\n\n{message}")
+                                    f" send_to_chat 工具或请用户转投回复）：\n\n{message}")
                     result = {"ok": True, "target": disp,
                               "note": "消息已送达目标聊天（目标分身不在也会被拉起）"}
     except Exception as e:
@@ -6393,7 +6393,7 @@ def handle_command(chat_id: str, text: str) -> None:
             warn = "\n⚠️ bypassPermissions = 白名单里的人可让 Claude 做任何事，风险自负。" \
                 if arg == "bypassPermissions" else ""
             send_text(chat_id, f"✅ 权限模式已切换：{arg}（下一条消息生效，仅本聊天；正在执行的任务"
-                               "会在本回合结束后用新模式重建）{warn}")
+                               f"会在本回合结束后用新模式重建）{warn}")
         else:
             send_text(chat_id, f"❌ 无效模式 {arg}\n可选：{' | '.join(sorted(PERMISSION_MODES))}")
     elif cmd == "/idle":
@@ -6517,6 +6517,8 @@ def on_message(event: P2ImMessageReceiveV1) -> None:
                       "请编辑 .env 设置 ALLOWED_USERS=<上面的 open_id>，然后重启机器人。")
             return
         if sender_id not in ALLOWED_USERS:
+            # 拒绝时把 open_id 落日志（换应用后白名单首次登记靠它，11-15）
+            log(f"[白名单拒绝] sender={sender_id} chat={chat_id}")
             send_text(chat_id, "🔒 你不在白名单（ALLOWED_USERS）内，无法使用该机器人。")
             return
 
