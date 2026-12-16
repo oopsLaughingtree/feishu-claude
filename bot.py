@@ -5601,7 +5601,7 @@ def _reboot_self() -> None:
 COMMANDS = ["/help", "/new", "/exit", "/stop", "/status", "/session", "/sessions",
             "/takeover", "/peek", "/observe", "/unobserve", "/unqueue", "/rename",
             "/cwd", "/file", "/mode", "/model", "/mute", "/unmute", "/quiet", "/unquiet",
-            "/listen", "/provider", "/handover", "/compact", "/roster", "/qa",
+            "/listen", "/provider", "/providers", "/handover", "/compact", "/roster", "/qa",
             "/hud", "/schedule", "/tasks", "/task", "/idle", "/skill", "/reboot", "/msg"]
 
 
@@ -6187,6 +6187,69 @@ def handle_command(chat_id: str, text: str) -> None:
             elif it["preview"]:
                 lines.append(f"   「{it['preview']}」")
         send_text(chat_id, "\n".join(lines))
+    elif cmd == "/providers":
+        # 一键总览（12-16）：当前所有驻留分身（含正工作的）各自实际用哪个 key/模型。
+        # 数据三层：聊天级绑定（/provider local）> 全局 settings.json（cc-switch 生效态）。
+        # 模型取绑定供应商 env 的 ANTHROPIC_MODEL / ANTHROPIC_DEFAULT_*_MODEL 映射
+        # （_configured_models 口径）；key 只显尾号（与 /provider 同保密口径）。
+        try:
+            glob_env = json.loads(CLAUDE_SETTINGS.read_text("utf-8")).get("env") or {}
+        except Exception:
+            glob_env = {}
+        glob_key = str(glob_env.get("ANTHROPIC_API_KEY") or glob_env.get("ANTHROPIC_AUTH_TOKEN") or "")
+        glob_tail = glob_key[-4:] if len(glob_key) >= 8 else "?"
+        glob_base = glob_env.get("ANTHROPIC_BASE_URL") or "?"
+        provs = _providers()
+
+        def _prov_by_env(env: dict):
+            """按 base+key 尾号匹配 cc-switch 库里的供应商名（对不上返回空）。"""
+            t = str(env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN") or "")[-4:]
+            b = env.get("ANTHROPIC_BASE_URL") or ""
+            return next((p for p in provs if p["key_tail"] == t and p["base"] == b), None)
+
+        def _models_line(env: dict) -> str:
+            ms = []
+            for tag, k in (("默认", "ANTHROPIC_MODEL"),
+                           ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+                           ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+                           ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+                           ("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL")):
+                v = str(env.get(k) or "").strip()
+                if v:
+                    ms.append(f"{tag}:{v}")
+            return " · ".join(ms) or "（env 未配模型键）"
+
+        with _running_lock:
+            slots = list(_running.values())
+        if not slots:
+            send_text(chat_id, "当前没有驻留分身进程（各群闲置后已回收；发消息会按绑定自动拉起）。")
+            return
+        lines = ["🔑 驻留分身 × API key / 模型 总览", ""]
+        seen_chats = set()
+        for s in sorted(slots, key=lambda x: -(x.get("last_event") or 0)):
+            cid = s.get("chat_id") or "?"
+            if cid in seen_chats:
+                continue   # 同一聊天多键（init 前后键迁移）只报一行
+            seen_chats.add(cid)
+            name = _chat_name(cid) or (_chat_label(cid).strip("[]") or f"…{cid[-6:]}")
+            busy = "🔴 工作中" if s.get("in_turn") else "🟢 空闲"
+            cp = _chat_provider(cid)   # 聊天级绑定存档（spawn 时实际注入的 env）
+            if cp.get("env"):
+                env = cp["env"]
+                src = f"{cp['name']}（本聊天绑定 · 本地）"
+            else:
+                env = glob_env          # 无绑定 = spawn 时用全局 settings 的 env
+                hit = _prov_by_env(glob_env)
+                src = f"{hit['name']}（全局生效）" if hit else "全局 settings（不在 cc-switch 库）"
+            key = str(env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN") or "")
+            tail = key[-4:] if len(key) >= 8 else "?"
+            base = env.get("ANTHROPIC_BASE_URL") or glob_base
+            lines.append(f"{busy} {name}")
+            lines.append(f"   key …{tail} @ {base} · {src}")
+            lines.append(f"   模型：{_models_line(env)}")
+        lines += ["", "（key 尾号 + 网关地址；绑定明细 /provider，模型清单 /model）"]
+        if _send_card(chat_id, _info_card("🔑 分身 key/模型 总览", "\n".join(lines))) is None:
+            send_text(chat_id, "\n".join(lines))
     elif cmd == "/msg":
         # 跨会话转投（12-06）：按群名给目标聊天的分身发消息——run_task 通道保证
         # 必达（目标分身不在也会被 --resume 拉起），不要求对方在线（与 SendMessage
