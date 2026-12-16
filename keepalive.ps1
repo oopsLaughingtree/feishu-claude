@@ -11,14 +11,17 @@ if (-not $running) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File "D:\work\feishu-claude\restart.ps1" -Reason keepalive
 }
 
-# ---- newapi 隧道保活（12-16）：127.0.0.1:8787 →115 的 18787（systemd 三跳隧道）→ 116 newapi ----
-# 本地 ssh 转发进程死了（重启/断网/宿主会话退出）= newapi-tuner组内 群全调不通，
-# 12-15、12-16 两次同因。8787 无人监听时拉起，已监听则跳过。
-$tunnelUp = Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue
-if (-not $tunnelUp) {
-    $logs = "D:\work\feishu-claude\logs"
+# newapi 本地转发：直接到 1.95 中转机的 8787，再由该机转到 116。
+# 仅有本地监听不代表上游可用：每轮检查完整 HTTP 路径，失败时重建隧道。
+$endpoint = "http://127.0.0.1:8787/v1/models"
+$status = & curl.exe --noproxy '*' -s -o NUL -w '%{http_code}' --max-time 8 $endpoint 2>$null
+if ($status -ne '401' -and $status -ne '200') {
+    $oldTunnels = Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
+        Where-Object { $_.CommandLine -like '*-L 8787:127.0.0.1:18787 115.120.29.0*' }
+    foreach ($tunnel in $oldTunnels) {
+        Stop-Process -Id $tunnel.ProcessId -Force
+    }
     Start-Process -FilePath "ssh" -ArgumentList `
-        '-N -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes -L 8787:127.0.0.1:18787 115.120.29.0' `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput "$logs\tunnel_console.log" -RedirectStandardError "$logs\tunnel_err.log"
+        '-N -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes -L 127.0.0.1:8787:127.0.0.1:8787 1.95.122.2' `
+        -WindowStyle Hidden
 }
