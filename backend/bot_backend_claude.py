@@ -160,6 +160,14 @@ class ClaudeBackend(AgentBackend):
                          err_type=str(evt.get("apiErrorType") or ""),
                          detail=_api_retry_detail(evt))
 
+        if etype == "system" and evt.get("subtype") == "compact_boundary":
+            # /compact 回执触发源（12-16 实证）：stdin 注入的 /compact 是 CLI 本地
+            # 执行的 slash 命令，不走模型回合——转录里该回合零 assistant 事件、
+            # CLI 也不吐 result，bot 的 ✅ 回执（挂在 result 上）永远不来，且
+            # in_turn 卡到下一回合才复位。compact_boundary 落盘 = 压缩完成的唯一
+            # 可靠信号，透传给 reader 发回执并清 in_turn。
+            return Event("compacted")
+
         if etype == "system" and evt.get("subtype") == "hook_started":
             return None   # hook 生命周期事件，转发层不消费
 

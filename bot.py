@@ -2762,6 +2762,17 @@ def _session_reader(chat_id: str, key: str, slot: dict) -> None:
                     extra = "，可 /provider 切换供应商" if "rate" in slot["p_retry_err"] else ""
                     send_text(chat_id, "⚠️ 上游 API 报错：" + chr(10) + slot["p_retry_detail"] +
                              chr(10) + "Claude 正在自动重试（最多 10 次，可能要等几分钟" + extra + "）…")
+            elif etype == "compacted":
+                # /compact 完成回执（12-16 实证）：stdin 注入的 /compact 不走模型
+                # 回合、CLI 不吐 result，回执和 in_turn 复位都挂不到正常收尾上——
+                # compact_boundary 是唯一可靠完成信号。发回执 + 清 in_turn
+                # （不复位会挡掉紧跟的第二条 /compact 并推迟闲置回收）。
+                slot["in_turn"] = False
+                if slot.get("p_thread") is not None:
+                    _stop_progress(chat_id, slot, "🧹 上下文已压缩",
+                                   "压缩完成（约 1 分钟，CLI 本地执行不调模型）")
+                else:
+                    send_text(chat_id, "🧹 上下文已压缩（CLI 本地执行，不调模型）。")
             elif etype == "tool_result":
                 # tool_result 事件（11-27）：结算轨迹里对应工具的耗时与成败。
                 _trail_settle(slot, e.data.get("tid") or "", bool(e.data.get("ok")))
